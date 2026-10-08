@@ -57,6 +57,11 @@ struct oidc_client_s {
     oidc_token_cb token_cb;
     oidc_close_cb close_cb;
 
+    // CSR (PEM) submitted with every full login. owned copy, see oidc_client_set_csr()
+    char *csr_pem;
+    // also send csr_pem with the next refresh; cleared by the next successful token response
+    bool csr_rotate;
+
     void *config;
     zt_jwt current;
     zt_jwt refresh_token;
@@ -111,6 +116,11 @@ int oidc_client_configure(oidc_client_t *clt, oidc_config_cb);
 int oidc_client_start(oidc_client_t *clt, oidc_token_cb);
 
 int oidc_client_mfa(oidc_client_t *clt, const char *code);
+
+// CSR (PEM) submitted with every full login so the controller can issue a session
+// certificate and bind the tokens to it. rotate=true additionally sends it with the
+// next refresh (one time). The string is copied. NULL clears both.
+int oidc_client_set_csr(oidc_client_t *clt, const char *csr_pem, bool rotate);
 
 // force token refresh ahead of normal cycle, error if called prior to oidc_client_start
 int oidc_client_refresh(oidc_client_t *clt);

@@ -751,6 +751,7 @@ static tlsuv_http_req_t *start_login_req(oidc_client_t *clt, auth_req *req, cons
                     .app_version = APP_VERSION,
             },
             .env_info = (ziti_env_info *)get_env_info(),
+            .csr_pem = clt->csr_pem,
     };
 
     size_t body_len;
@@ -1013,6 +1014,7 @@ int oidc_client_close(oidc_client_t *clt, oidc_close_cb cb) {
     cstr_drop(&clt->provider_url);
     failover_forget(clt);
     cstr_drop(&clt->failover_url);
+    FREE(clt->csr_pem);
     model_map_clear(&clt->ext_tokens, (_free_f)zt_jwt_free);
     zt_jwt_drop(&clt->current);
     zt_jwt_drop(&clt->refresh_token);
@@ -1021,6 +1023,13 @@ int oidc_client_close(oidc_client_t *clt, oidc_close_cb cb) {
         failed_auth_req(clt->request, NULL, NULL, strerror(ECANCELED));
     }
 
+    return 0;
+}
+
+int oidc_client_set_csr(oidc_client_t *clt, const char *csr_pem, bool rotate) {
+    free(clt->csr_pem);
+    clt->csr_pem = csr_pem ? strdup(csr_pem) : NULL;
+    clt->csr_rotate = clt->csr_pem != NULL && rotate;
     return 0;
 }
 
