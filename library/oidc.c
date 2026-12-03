@@ -645,8 +645,11 @@ static void code_cb(tlsuv_http_resp_t *http_resp, void *ctx) {
             return;
         }
         code += strlen("code=");
+        char *end = strchr(code, '&'); // the code ends at the next query param (the redirect carries state after it)
+        cstr auth_code = end ? cstr_with_n(code, end - code) : cstr_from(code);
 
-        request_token(req, code);
+        request_token(req, cstr_str(&auth_code));
+        cstr_drop(&auth_code);
     } else {
         // raw resp_cb: no parsed JSON body to classify against
         failed_auth_req(req, http_resp, NULL, http_resp->status);
