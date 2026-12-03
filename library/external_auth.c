@@ -220,6 +220,23 @@ extern int ziti_ext_auth_set_params(ziti_context ztx, const ziti_auth_query_para
     return ZITI_OK;
 }
 
+extern int ziti_ext_auth_set_callback_address(ziti_context ztx, ziti_ext_auth_callback_address address) {
+    if (ztx->ext_auth == NULL && ztx->ext_auth2 == NULL) {
+        return ZITI_INVALID_STATE;
+    }
+    switch (address) {
+        case ziti_ext_auth_callback_localhost:
+        case ziti_ext_auth_callback_ipv4:
+        case ziti_ext_auth_callback_ipv6:
+            break;
+        default:
+            return ZITI_INVALID_CONFIG;
+    }
+    if (ztx->ext_auth) ztx->ext_auth->callback_address = address;
+    if (ztx->ext_auth2) ztx->ext_auth2->callback_address = address;
+    return ZITI_OK;
+}
+
 extern int ziti_ext_auth(ziti_context ztx,
                          void (*ziti_ext_launch)(ziti_context, const char*, void *), void *ctx) {
     if (ztx->ext_auth == NULL && ztx->ext_auth2 == NULL) {

@@ -28,6 +28,13 @@
 extern "C" {
 #endif
 
+/** Loopback address advertised to the external provider. */
+typedef enum {
+    ziti_ext_auth_callback_localhost = 0,
+    ziti_ext_auth_callback_ipv4,
+    ziti_ext_auth_callback_ipv6,
+} ziti_ext_auth_callback_address;
+
 typedef void (*ziti_ext_signers_cb)(ziti_context, int err, ziti_jwt_signer_array, void*);
 
 /**
@@ -102,6 +109,23 @@ extern int ziti_ext_auth(ziti_context ztx, ziti_ext_auth_launch_cb launch_cb, vo
  */
 ZITI_FUNC
 extern int ziti_ext_auth_set_params(ziti_context ztx, const ziti_auth_query_param *params, int count);
+
+/**
+ * @brief Select the loopback address of the external authentication callback.
+ *
+ * The SDK advertises the selected address as redirect URI and binds the
+ * callback listener to the matching address family. The default is
+ * #ziti_ext_auth_callback_localhost. The provider registration must contain
+ * the resulting redirect URI. Call before ziti_ext_auth(); a running login
+ * keeps the address it started with.
+ *
+ * @param ztx the handle to the Ziti Edge identity context
+ * @param address the loopback address to advertise
+ * @return #ZITI_OK, #ZITI_INVALID_STATE without an external signer,
+ *         #ZITI_INVALID_CONFIG for an unknown address
+ */
+ZITI_FUNC
+extern int ziti_ext_auth_set_callback_address(ziti_context ztx, ziti_ext_auth_callback_address address);
 
 /**
  * @brief Submit external authentication token

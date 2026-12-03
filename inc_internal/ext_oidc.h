@@ -20,6 +20,7 @@
 #include <stdbool.h>
 #include <uv.h>
 #include <ziti/ziti_model.h>
+#include <ziti/ext_auth.h>
 #include "tlsuv/http.h"
 #include "jwt.h"
 
@@ -68,6 +69,7 @@ struct ext_oidc_client_s {
     tlsuv_http_pair *auth_params;
     int auth_params_count;
 
+    ziti_ext_auth_callback_address callback_address;
     struct auth_req *request;
 
     // browser callback held open until controller verdict (or watchdog fires)

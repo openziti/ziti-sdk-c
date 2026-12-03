@@ -52,6 +52,8 @@
 #define auth_url_path "/auth/callback"
 #define cb_url(host,port,path) "http://" host ":" _str(port) path
 #define default_cb_url cb_url("localhost",auth_cb_port,auth_url_path)
+#define ipv4_cb_url cb_url("127.0.0.1",auth_cb_port,auth_url_path)
+#define ipv6_cb_url cb_url("[::1]",auth_cb_port,auth_url_path)
 
 // only "openid" belongs in the default scope: it is the one scope OIDC requires.
 // do NOT add other scopes here (e.g. offline_access) -- scope is an optional field and any
@@ -117,7 +119,18 @@ typedef struct auth_req {
     char *id;
     struct ext_link_req *elr;
     uv_os_sock_t clt_sock;
+    ziti_ext_auth_callback_address callback_address;
+    const char *redirect_uri;
 } auth_req;
+
+static const char *callback_redirect_uri(ziti_ext_auth_callback_address address) {
+    switch (address) {
+        case ziti_ext_auth_callback_localhost: return default_cb_url;
+        case ziti_ext_auth_callback_ipv4: return ipv4_cb_url;
+        case ziti_ext_auth_callback_ipv6: return ipv6_cb_url;
+        default: return NULL;
+    }
+}
 
 // claims with no debugging value that may also be sensitive (session/correlation IDs)
 static const char *OPAQUE_CLAIMS[] = { "jti", "sid", "nonce", NULL };
@@ -515,7 +528,7 @@ static void request_token(auth_req *req, const char *auth_code) {
             {"grant_type",    "authorization_code"},
             {"code_verifier", req->code_verifier},
             {"client_id",     clt->signer_cfg.client_id},
-            {"redirect_uri",  default_cb_url},
+            {"redirect_uri",  req->redirect_uri},
     };
     tlsuv_http_req_form(token_req, sizeof(form) / sizeof(form[0]), form);
 }
@@ -696,12 +709,26 @@ static void ext_done(uv_work_t *wr, int status) {
 
 static void ext_start_auth(auth_req *req, const char *ep, int qc, tlsuv_http_pair q[]) {
     uv_loop_t *loop = req->clt->timer->loop;
-    struct sockaddr_in6 addr = {
-            .sin6_family = AF_INET6,
-            .sin6_addr = IN6ADDR_LOOPBACK_INIT,
-            .sin6_port = htons(auth_cb_port),
-    };
-    int sock = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_storage addr = {0};
+    socklen_t addr_len;
+    if (req->callback_address == ziti_ext_auth_callback_ipv4) {
+        struct sockaddr_in *in4 = (struct sockaddr_in *) &addr;
+        in4->sin_family = AF_INET;
+        in4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        in4->sin_port = htons(auth_cb_port);
+        addr_len = sizeof(*in4);
+    } else {
+        struct sockaddr_in6 *in6 = (struct sockaddr_in6 *) &addr;
+        in6->sin6_family = AF_INET6;
+        in6->sin6_addr = (struct in6_addr) IN6ADDR_LOOPBACK_INIT;
+        in6->sin6_port = htons(auth_cb_port);
+        addr_len = sizeof(*in6);
+    }
+    int sock = socket(addr.ss_family, SOCK_STREAM, 0);
+    if (sock == INVALID_SOCK) {
+        failed_auth_req(req, strerror(errno));
+        return;
+    }
     int off = 0;
     int on = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (void *) &on, sizeof(on));
@@ -709,9 +736,11 @@ static void ext_start_auth(auth_req *req, const char *ep, int qc, tlsuv_http_pai
     setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
 #endif
 #if defined(IPV6_V6ONLY)
-    setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (void *) &off, sizeof(off));
+    if (addr.ss_family == AF_INET6) {
+        setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (void *) &off, sizeof(off));
+    }
 #endif
-    if (bind(sock, (const struct sockaddr *) &addr, sizeof(addr)) || listen(sock, 1)) {
+    if (bind(sock, (const struct sockaddr *) &addr, addr_len) || listen(sock, 1)) {
         failed_auth_req(req, strerror(errno));
         close_socket(sock);
         return;
@@ -778,6 +807,12 @@ int ext_oidc_client_start(ext_oidc_client_t *clt, ext_oidc_token_cb cb) {
     OIDC_LOG(DEBUG, "requesting authentication code from auth_url[%s]", auth_url);
     auth_req *req = new_auth_req(clt);
     clt->request = req;
+    req->callback_address = clt->callback_address;
+    req->redirect_uri = callback_redirect_uri(req->callback_address);
+    if (req->redirect_uri == NULL) {
+        failed_auth_req(req, "invalid callback address");
+        return 0;
+    }
 
     cstr scope = cstr_from(default_scope);
     const char *s;
@@ -789,7 +824,7 @@ int ext_oidc_client_start(ext_oidc_client_t *clt, ext_oidc_token_cb cb) {
             {"client_id",             clt->signer_cfg.client_id},
             {"scope",                 cstr_str(&scope)},
             {"response_type",         "code"},
-            {"redirect_uri",          default_cb_url},
+            {"redirect_uri",          req->redirect_uri},
             {"code_challenge",        req->code_challenge},
             {"code_challenge_method", "S256"},
             {"state",                 req->state},
