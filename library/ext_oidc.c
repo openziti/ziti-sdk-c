@@ -52,8 +52,6 @@
 #define auth_url_path "/auth/callback"
 #define cb_url(host,port,path) "http://" host ":" _str(port) path
 #define default_cb_url cb_url("localhost",auth_cb_port,auth_url_path)
-#define ipv4_cb_url cb_url("127.0.0.1",auth_cb_port,auth_url_path)
-#define ipv6_cb_url cb_url("[::1]",auth_cb_port,auth_url_path)
 
 // only "openid" belongs in the default scope: it is the one scope OIDC requires.
 // do NOT add other scopes here (e.g. offline_access) -- scope is an optional field and any
@@ -119,17 +117,53 @@ typedef struct auth_req {
     char *id;
     struct ext_link_req *elr;
     uv_os_sock_t clt_sock;
-    ziti_ext_auth_callback_address callback_address;
-    const char *redirect_uri;
+    char *redirect_uri;
+    struct sockaddr_storage cb_addr;
+    socklen_t cb_addr_len;
 } auth_req;
 
-static const char *callback_redirect_uri(ziti_ext_auth_callback_address address) {
-    switch (address) {
-        case ziti_ext_auth_callback_localhost: return default_cb_url;
-        case ziti_ext_auth_callback_ipv4: return ipv4_cb_url;
-        case ziti_ext_auth_callback_ipv6: return ipv6_cb_url;
-        default: return NULL;
+int ext_oidc_redirect_addr(const char *uri, struct sockaddr_storage *addr, socklen_t *addr_len) {
+    struct tlsuv_url_s url;
+    if (uri == NULL || tlsuv_parse_url(&url, uri) != 0) return -1;
+    // RFC 8252 section 7.3: plain http, loopback host, explicit port; RFC 6749 section 3.1.2: no fragment
+    if (url.scheme_len != 4 || strncmp(url.scheme, "http", 4) != 0 ||
+        url.username != NULL || url.hostname_len == 0 || strchr(uri, '#') != NULL) {
+        return -1;
     }
+
+    // tlsuv strips the brackets of an IPv6 literal and cuts off a zone id; a zone id leaves '%' here
+    const char *host_end = url.hostname + url.hostname_len;
+    bool ipv6 = *host_end == ']';
+    // the port must be plain digits followed by the path: tlsuv also accepts a sign or blanks
+    const char *port = host_end + ipv6;
+    if (*port++ != ':') return -1;
+    size_t port_len = strspn(port, "0123456789");
+    if (port_len == 0 || port[port_len] != '/') return -1;
+
+    char host[64];
+    if (url.hostname_len >= sizeof(host)) return -1;
+    memcpy(host, url.hostname, url.hostname_len);
+    host[url.hostname_len] = '\0';
+
+    memset(addr, 0, sizeof(*addr));
+    struct sockaddr_in *in4 = (struct sockaddr_in *) addr;
+    struct sockaddr_in6 *in6 = (struct sockaddr_in6 *) addr;
+    const struct in6_addr loopback6 = IN6ADDR_LOOPBACK_INIT;
+    if (ipv6) {
+        if (uv_ip6_addr(host, url.port, in6) != 0 ||
+            memcmp(&in6->sin6_addr, &loopback6, sizeof(loopback6)) != 0) return -1;
+        *addr_len = sizeof(*in6);
+    } else if (strcmp(host, "localhost") == 0) {
+        // localhost keeps the IPv6 listener of earlier releases
+        uv_ip6_addr("::1", url.port, in6);
+        *addr_len = sizeof(*in6);
+    } else if (uv_ip4_addr(host, url.port, in4) == 0) {
+        if ((ntohl(in4->sin_addr.s_addr) >> 24) != 127) return -1;
+        *addr_len = sizeof(*in4);
+    } else {
+        return -1;
+    }
+    return 0;
 }
 
 // claims with no debugging value that may also be sensitive (session/correlation IDs)
@@ -434,6 +468,7 @@ static void free_auth_req(auth_req *req) {
         req->clt_sock = INVALID_SOCK;
     }
     FREE(req->id);
+    FREE(req->redirect_uri);
     free(req);
 }
 
@@ -709,22 +744,9 @@ static void ext_done(uv_work_t *wr, int status) {
 
 static void ext_start_auth(auth_req *req, const char *ep, int qc, tlsuv_http_pair q[]) {
     uv_loop_t *loop = req->clt->timer->loop;
-    struct sockaddr_storage addr = {0};
-    socklen_t addr_len;
-    if (req->callback_address == ziti_ext_auth_callback_ipv4) {
-        struct sockaddr_in *in4 = (struct sockaddr_in *) &addr;
-        in4->sin_family = AF_INET;
-        in4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        in4->sin_port = htons(auth_cb_port);
-        addr_len = sizeof(*in4);
-    } else {
-        struct sockaddr_in6 *in6 = (struct sockaddr_in6 *) &addr;
-        in6->sin6_family = AF_INET6;
-        in6->sin6_addr = (struct in6_addr) IN6ADDR_LOOPBACK_INIT;
-        in6->sin6_port = htons(auth_cb_port);
-        addr_len = sizeof(*in6);
-    }
-    int sock = socket(addr.ss_family, SOCK_STREAM, 0);
+    struct sockaddr_storage addr = req->cb_addr;
+    socklen_t addr_len = req->cb_addr_len;
+    uv_os_sock_t sock = socket(addr.ss_family, SOCK_STREAM, 0);
     if (sock == INVALID_SOCK) {
         failed_auth_req(req, strerror(errno));
         return;
@@ -807,10 +829,9 @@ int ext_oidc_client_start(ext_oidc_client_t *clt, ext_oidc_token_cb cb) {
     OIDC_LOG(DEBUG, "requesting authentication code from auth_url[%s]", auth_url);
     auth_req *req = new_auth_req(clt);
     clt->request = req;
-    req->callback_address = clt->callback_address;
-    req->redirect_uri = callback_redirect_uri(req->callback_address);
-    if (req->redirect_uri == NULL) {
-        failed_auth_req(req, "invalid callback address");
+    req->redirect_uri = strdup(clt->redirect_uri ? clt->redirect_uri : default_cb_url);
+    if (ext_oidc_redirect_addr(req->redirect_uri, &req->cb_addr, &req->cb_addr_len) != 0) {
+        failed_auth_req(req, "invalid redirect URI");
         return 0;
     }
 

@@ -20,7 +20,6 @@
 #include <stdbool.h>
 #include <uv.h>
 #include <ziti/ziti_model.h>
-#include <ziti/ext_auth.h>
 #include "tlsuv/http.h"
 #include "jwt.h"
 
@@ -69,13 +68,17 @@ struct ext_oidc_client_s {
     tlsuv_http_pair *auth_params;
     int auth_params_count;
 
-    ziti_ext_auth_callback_address callback_address;
+    // redirect URI set by the application, NULL for the default; the ziti_context keeps the string
+    const char *redirect_uri;
     struct auth_req *request;
 
     // browser callback held open until controller verdict (or watchdog fires)
     uv_os_sock_t pending_sock;
     uv_timer_t *pending_timer;
 };
+
+// Parse a loopback redirect URI into the listener address. Returns 0 or -1.
+int ext_oidc_redirect_addr(const char *uri, struct sockaddr_storage *addr, socklen_t *addr_len);
 
 // init
 int ext_oidc_client_init(uv_loop_t *loop, ext_oidc_client_t *clt,

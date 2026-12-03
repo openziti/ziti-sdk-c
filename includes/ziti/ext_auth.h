@@ -28,13 +28,6 @@
 extern "C" {
 #endif
 
-/** Loopback address advertised to the external provider. */
-typedef enum {
-    ziti_ext_auth_callback_localhost = 0,
-    ziti_ext_auth_callback_ipv4,
-    ziti_ext_auth_callback_ipv6,
-} ziti_ext_auth_callback_address;
-
 typedef void (*ziti_ext_signers_cb)(ziti_context, int err, ziti_jwt_signer_array, void*);
 
 /**
@@ -111,21 +104,24 @@ ZITI_FUNC
 extern int ziti_ext_auth_set_params(ziti_context ztx, const ziti_auth_query_param *params, int count);
 
 /**
- * @brief Select the loopback address of the external authentication callback.
+ * @brief Set the redirect URI of the external authentication callback.
  *
- * The SDK advertises the selected address as redirect URI and binds the
- * callback listener to the matching address family. The default is
- * #ziti_ext_auth_callback_localhost. The provider registration must contain
- * the resulting redirect URI. Call before ziti_ext_auth(); a running login
- * keeps the address it started with.
+ * The URI has the form `http://<host>:<port><path>`. Valid hosts are
+ * `localhost`, an IPv4 address in `127.0.0.0/8` and `[::1]`. The SDK sends
+ * the URI in the authorization request and in the token exchange, and binds
+ * the callback listener to the host address and the port. `localhost` binds
+ * to `::1`. The default is `http://localhost:20314/auth/callback`; NULL
+ * restores it. The provider registration must contain the URI. The setting
+ * applies to the current and later external signers; a login that already
+ * sent its authorization request keeps its URI.
  *
  * @param ztx the handle to the Ziti Edge identity context
- * @param address the loopback address to advertise
+ * @param redirect_uri the redirect URI (copied by the SDK), or NULL
  * @return #ZITI_OK, #ZITI_INVALID_STATE without an external signer,
- *         #ZITI_INVALID_CONFIG for an unknown address
+ *         #ZITI_INVALID_CONFIG for an invalid URI, #ZITI_ALLOC_FAILED
  */
 ZITI_FUNC
-extern int ziti_ext_auth_set_callback_address(ziti_context ztx, ziti_ext_auth_callback_address address);
+extern int ziti_ext_auth_set_redirect_uri(ziti_context ztx, const char *redirect_uri);
 
 /**
  * @brief Submit external authentication token

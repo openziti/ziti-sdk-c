@@ -72,6 +72,7 @@ int ztx_init_external_auth(ziti_context ztx, const ziti_jwt_signer *oidc_cfg, bo
             }
             oidc->data = ztx;
         }
+        oidc->redirect_uri = ztx->ext_auth_redirect_uri;
 
         if (secondary) {
             ztx->ext_auth2 = oidc;
@@ -220,20 +221,23 @@ extern int ziti_ext_auth_set_params(ziti_context ztx, const ziti_auth_query_para
     return ZITI_OK;
 }
 
-extern int ziti_ext_auth_set_callback_address(ziti_context ztx, ziti_ext_auth_callback_address address) {
+extern int ziti_ext_auth_set_redirect_uri(ziti_context ztx, const char *redirect_uri) {
     if (ztx->ext_auth == NULL && ztx->ext_auth2 == NULL) {
         return ZITI_INVALID_STATE;
     }
-    switch (address) {
-        case ziti_ext_auth_callback_localhost:
-        case ziti_ext_auth_callback_ipv4:
-        case ziti_ext_auth_callback_ipv6:
-            break;
-        default:
-            return ZITI_INVALID_CONFIG;
+    struct sockaddr_storage addr;
+    socklen_t addr_len;
+    if (redirect_uri && ext_oidc_redirect_addr(redirect_uri, &addr, &addr_len) != 0) {
+        return ZITI_INVALID_CONFIG;
     }
-    if (ztx->ext_auth) ztx->ext_auth->callback_address = address;
-    if (ztx->ext_auth2) ztx->ext_auth2->callback_address = address;
+    char *copy = NULL;
+    if (redirect_uri && (copy = strdup(redirect_uri)) == NULL) {
+        return ZITI_ALLOC_FAILED;
+    }
+    free(ztx->ext_auth_redirect_uri);
+    ztx->ext_auth_redirect_uri = copy;
+    if (ztx->ext_auth) ztx->ext_auth->redirect_uri = copy;
+    if (ztx->ext_auth2) ztx->ext_auth2->redirect_uri = copy;
     return ZITI_OK;
 }
 

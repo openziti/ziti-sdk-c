@@ -1112,6 +1112,7 @@ static void free_ztx(uv_handle_t *h) {
 
     ziti_send_event(ztx, &ev);
     free_ziti_identity_data_ptr(ztx->identity_data);
+    free(ztx->ext_auth_redirect_uri);
 
     ZTX_LOG(INFO, "shutdown is complete\n");
     free(ztx);

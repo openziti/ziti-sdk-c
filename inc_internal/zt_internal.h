@@ -138,6 +138,7 @@ struct ziti_ctx {
     model_map ext_signers;
     struct ext_oidc_client_s *ext_auth;
     struct ext_oidc_client_s *ext_auth2;
+    char *ext_auth_redirect_uri;
     void (*ext_launch_cb)(ziti_context, const char*, void*);
     void *ext_launch_ctx;
     ziti_enroll_key_cb enroll_key_cb;

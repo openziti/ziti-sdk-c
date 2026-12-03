@@ -38,7 +38,7 @@ struct CallbackFlow {
     ext_oidc_client_t client{};
     std::string url;
     bool failed = false;
-    int browser = INVALID_SOCK;
+    uv_os_sock_t browser = INVALID_SOCK;
 
     CallbackFlow() {
         REQUIRE(uv_loop_init(&loop) == 0);
@@ -72,20 +72,19 @@ struct CallbackFlow {
         }) == 0);
     }
 
-    int connect_to(int family) {
-        int sock = static_cast<int>(::socket(family, SOCK_STREAM, 0));
-        if (sock == INVALID_SOCK) return INVALID_SOCK;
+    uv_os_sock_t connect_to(const char *host, int port) {
         sockaddr_storage storage{};
         int len;
-        if (family == AF_INET) {
-            auto addr = reinterpret_cast<sockaddr_in *>(&storage);
-            uv_ip4_addr("127.0.0.1", 20314, addr);
-            len = sizeof(*addr);
+        auto in4 = reinterpret_cast<sockaddr_in *>(&storage);
+        auto in6 = reinterpret_cast<sockaddr_in6 *>(&storage);
+        if (uv_ip4_addr(host, port, in4) == 0) {
+            len = sizeof(*in4);
         } else {
-            auto addr = reinterpret_cast<sockaddr_in6 *>(&storage);
-            uv_ip6_addr("::1", 20314, addr);
-            len = sizeof(*addr);
+            REQUIRE(uv_ip6_addr(host, port, in6) == 0);
+            len = sizeof(*in6);
         }
+        uv_os_sock_t sock = ::socket(storage.ss_family, SOCK_STREAM, 0);
+        if (sock == INVALID_SOCK) return INVALID_SOCK;
         if (::connect(sock, reinterpret_cast<sockaddr *>(&storage), len) != 0) {
             close_socket(sock);
             return INVALID_SOCK;
@@ -93,11 +92,11 @@ struct CallbackFlow {
         return sock;
     }
 
-    void complete(int family) {
-        browser = connect_to(family);
+    void complete(const char *host, int port, const std::string &path) {
+        browser = connect_to(host, port);
         REQUIRE(browser != INVALID_SOCK);
         auto query = url.substr(url.find('?') + 1);
-        auto request = "GET /auth/callback?code=test-code&state=" + form_value(query, "state") +
+        auto request = "GET " + path + "?code=test-code&state=" + form_value(query, "state") +
                        " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         REQUIRE(send(browser, request.data(), static_cast<int>(request.size()), 0) == static_cast<int>(request.size()));
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -114,36 +113,82 @@ struct CallbackFlow {
 };
 }
 
-TEST_CASE("External callback uses the selected literal and matching listener", "[ext-oidc-loopback]") {
+TEST_CASE("External callback sends the configured URI and listens on its address", "[ext-oidc-loopback]") {
     CallbackFlow flow;
-    int family = AF_INET6;
-    std::string expected = "http://localhost:20314/auth/callback";
+    const char *configured = nullptr;
+    std::string uri = "http://localhost:20314/auth/callback";
+    const char *host = "::1";
+    int port = 20314;
+    std::string path = "/auth/callback";
     SECTION("compatibility default") {}
-    SECTION("IPv4 loopback") {
-        flow.client.callback_address = ziti_ext_auth_callback_ipv4;
-        family = AF_INET;
-        expected = "http://127.0.0.1:20314/auth/callback";
+    SECTION("IPv4 loopback with custom port and path") {
+        configured = "http://127.0.0.1:20317/oidc/cb";
+        host = "127.0.0.1";
+        port = 20317;
+        path = "/oidc/cb";
     }
     SECTION("IPv6 loopback") {
-        flow.client.callback_address = ziti_ext_auth_callback_ipv6;
-        expected = "http://[::1]:20314/auth/callback";
+        configured = "http://[::1]:20318/auth/callback";
+        port = 20318;
+    }
+    if (configured) {
+        uri = configured;
+        flow.client.redirect_uri = configured;
     }
     flow.start();
     REQUIRE_FALSE(flow.url.empty());
     auto query = flow.url.substr(flow.url.find('?') + 1);
-    CHECK(form_value(query, "redirect_uri") == expected);
+    CHECK(form_value(query, "redirect_uri") == uri);
     CHECK(form_value(query, "code_challenge_method") == "S256");
     CHECK_FALSE(form_value(query, "state").empty());
     // Reconfiguration is for subsequent flows; token exchange must retain the original URI.
-    flow.client.callback_address = ziti_ext_auth_callback_ipv4;
-    flow.complete(family);
+    flow.client.redirect_uri = "http://127.0.0.1:20319/other";
+    flow.complete(host, port, path);
 }
 
-TEST_CASE("Invalid callback selection does not launch a browser", "[ext-oidc-loopback]") {
-    CallbackFlow flow;
-    flow.client.callback_address = static_cast<ziti_ext_auth_callback_address>(99);
-    flow.start();
-    CHECK(flow.url.empty());
-    CHECK(flow.failed);
-    CHECK(flow.provider.count("/token") == 0);
+TEST_CASE("Redirect URI accepts only loopback http with explicit port and path", "[ext-oidc-loopback]") {
+    sockaddr_storage addr{};
+    socklen_t len = 0;
+
+    for (auto uri : {"http://localhost:20314/auth/callback",
+                     "http://127.0.0.1:8080/cb",
+                     "http://127.255.0.9:1/x",
+                     "http://[::1]:20314/auth/callback"}) {
+        INFO(uri);
+        CHECK(ext_oidc_redirect_addr(uri, &addr, &len) == 0);
+    }
+
+    REQUIRE(ext_oidc_redirect_addr("http://127.0.0.9:4321/cb", &addr, &len) == 0);
+    REQUIRE(addr.ss_family == AF_INET);
+    CHECK(len == sizeof(sockaddr_in));
+    CHECK(ntohs(reinterpret_cast<sockaddr_in *>(&addr)->sin_port) == 4321);
+    char ip[INET6_ADDRSTRLEN];
+    uv_ip4_name(reinterpret_cast<sockaddr_in *>(&addr), ip, sizeof(ip));
+    CHECK(std::string(ip) == "127.0.0.9");
+
+    REQUIRE(ext_oidc_redirect_addr("http://localhost:20314/auth/callback", &addr, &len) == 0);
+    CHECK(addr.ss_family == AF_INET6);
+
+    CHECK(ext_oidc_redirect_addr(nullptr, &addr, &len) != 0);
+    for (auto uri : {"https://127.0.0.1:20314/cb",
+                     "http://example.com:20314/cb",
+                     "http://10.0.0.1:20314/cb",
+                     "http://128.0.0.1:20314/cb",
+                     "http://127.1:20314/cb",
+                     "http://[::2]:20314/cb",
+                     "http://[::1%25lo]:20314/cb",
+                     "http://[127.0.0.1]:20314/cb",
+                     "http://::1:20314/cb",
+                     "http://localhost/cb",
+                     "http://localhost:0/cb",
+                     "http://localhost:70000/cb",
+                     "http://localhost:20314",
+                     "http://user@localhost:20314/cb",
+                     "http://localhost:20314/cb#frag",
+                     "http://localhost:+20314/cb",
+                     "http://localhost: 20314/cb",
+                     "localhost:20314/cb"}) {
+        INFO(uri);
+        CHECK(ext_oidc_redirect_addr(uri, &addr, &len) != 0);
+    }
 }
