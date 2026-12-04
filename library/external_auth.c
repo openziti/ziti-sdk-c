@@ -220,6 +220,32 @@ extern int ziti_ext_auth_set_params(ziti_context ztx, const ziti_auth_query_para
     return ZITI_OK;
 }
 
+// The sign-in that enrolls the identity describes the device to the signer, unless the app set params of its own.
+// An enrollment service acting as the signer, such as ZDAS, names the new device from it. ZDAS refuses the whole
+// sign-in for a device_name over 255 characters or with a ':', so such a hostname goes as `hostname` only, like an
+// empty one or `localhost`.
+static void ext_auth_add_device_info(ziti_context ztx) {
+    if (ztx->ext_auth == NULL || ztx->ext_auth->auth_params != NULL ||
+        ztx->identity_data != NULL || ztx->id_creds.cert != NULL ||
+        (ztx->opts.enroll_mode != ziti_enroll_cert && ztx->opts.enroll_mode != ziti_enroll_token)) {
+        return;
+    }
+
+    const ziti_env_info *env = get_env_info();
+    const char *host = env->hostname && *env->hostname ? env->hostname : NULL;
+    bool host_names_device = host && strlen(host) <= 255 && strchr(host, ':') == NULL &&
+                             strcasecmp(host, "localhost") != 0;
+    ziti_auth_query_param params[] = {
+            {"device_name", host_names_device ? host : NULL},
+            {"hostname",    host},
+            {"os",          env->os},
+            {"os_release",  env->os_release},
+            {"os_version",  env->os_version},
+            {"arch",        env->arch},
+    };
+    ziti_ext_auth_set_params(ztx, params, sizeof(params) / sizeof(params[0]));
+}
+
 extern int ziti_ext_auth(ziti_context ztx,
                          void (*ziti_ext_launch)(ziti_context, const char*, void *), void *ctx) {
     if (ztx->ext_auth == NULL && ztx->ext_auth2 == NULL) {
@@ -228,6 +254,8 @@ extern int ziti_ext_auth(ziti_context ztx,
     if (ziti_ext_launch == NULL) {
         return ZITI_INVALID_STATE;
     }
+
+    ext_auth_add_device_info(ztx);
 
     ztx->ext_launch_cb = ziti_ext_launch;
     ztx->ext_launch_ctx = ctx;
