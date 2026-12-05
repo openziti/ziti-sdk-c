@@ -417,6 +417,7 @@ void legacy_timer_cb(uv_timer_t *t) {
     } else {
         cstr bearer = cstr_from_fmt(HTTP_BEARER_FMT, cstr_str(&auth->primary_jwt));
         tlsuv_http_req_header(req, HTTP_AUTHORIZATION, cstr_str(&bearer));
+        cstr_drop(&bearer);
         tlsuv_http_req_query(req, 1, &(tlsuv_http_pair){"method", "ext-jwt"});
     }
 
