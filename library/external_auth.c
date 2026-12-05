@@ -223,7 +223,8 @@ extern int ziti_ext_auth_set_params(ziti_context ztx, const ziti_auth_query_para
 // The sign-in that enrolls the identity describes the device to the signer, unless the app set params of its own.
 // An enrollment service acting as the signer, such as ZDAS, names the new device from it. ZDAS refuses the whole
 // sign-in for a device_name over 255 characters or with a ':', so such a hostname goes as `hostname` only, like an
-// empty one or `localhost`.
+// empty one or `localhost`. The device_name leaves out a `.local` (mDNS) or `.localdomain` (placeholder) suffix,
+// which is not part of the machine's name; `hostname` goes as it is.
 static void ext_auth_add_device_info(ziti_context ztx) {
     if (ztx->ext_auth == NULL || ztx->ext_auth->auth_params != NULL ||
         ztx->identity_data != NULL || ztx->id_creds.cert != NULL ||
@@ -233,10 +234,28 @@ static void ext_auth_add_device_info(ziti_context ztx) {
 
     const ziti_env_info *env = get_env_info();
     const char *host = env->hostname && *env->hostname ? env->hostname : NULL;
-    bool host_names_device = host && strlen(host) <= 255 && strchr(host, ':') == NULL &&
-                             strcasecmp(host, "localhost") != 0;
+
+    char device_name[256]; // 255 characters, the most ZDAS takes, and the NUL
+    bool host_names_device = false;
+    if (host) {
+        static const char *const local_suffixes[] = {".local", ".localdomain"};
+        size_t len = strlen(host);
+        for (size_t i = 0; i < sizeof(local_suffixes) / sizeof(local_suffixes[0]); i++) {
+            size_t suffix_len = strlen(local_suffixes[i]);
+            if (len > suffix_len && strcasecmp(host + len - suffix_len, local_suffixes[i]) == 0) {
+                len -= suffix_len;
+                break;
+            }
+        }
+        if (len < sizeof(device_name)) {
+            memcpy(device_name, host, len);
+            device_name[len] = '\0';
+            host_names_device = strchr(device_name, ':') == NULL && strcasecmp(device_name, "localhost") != 0;
+        }
+    }
+
     ziti_auth_query_param params[] = {
-            {"device_name", host_names_device ? host : NULL},
+            {"device_name", host_names_device ? device_name : NULL},
             {"hostname",    host},
             {"os",          env->os},
             {"os_release",  env->os_release},
