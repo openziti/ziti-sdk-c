@@ -1268,9 +1268,10 @@ static void oidc_deliver(oidc_client_t *clt) {
 
     uint64_t delay = oidc_refresh_delay(clt);
     if (clt->session_cert_rotate_at != 0) {
-        // the refresh that rotates the session cert is the token refresh: wake up for whichever comes first
+        // the refresh that rotates the session cert is the token refresh: wake up for whichever comes first. never
+        // at once: a cert that is due and was not renewed (its request failed) is tried again later, not in a loop
         int64_t until = clt->session_cert_rotate_at - now.tv_sec;
-        uint64_t until_ms = until > 0 ? (uint64_t) until * 1000 : 0;
+        uint64_t until_ms = until > 30 ? (uint64_t) until * 1000 : 30 * 1000;
         if (until_ms < delay) delay = until_ms;
     }
     assert(clt->timer && !uv_is_closing((uv_handle_t*)clt->timer));
@@ -1303,6 +1304,12 @@ static void oidc_cert_cb(tlsuv_http_resp_t *http_resp, const char *err, json_obj
     }
     if (!paired) {
         OIDC_LOG(WARN, "the token is delivered without a new session certificate, the next delivery asks again");
+        if (clt->session_pair.cert != NULL) {
+            // a renewal that failed is tried again later, not at once: two thirds of what is left of the cert
+            ziti_credential_t view;
+            zt_credential_from_x509(clt->session_pair.key, clt->session_pair.cert, &view);
+            clt->session_cert_rotate_at = zt_session_cert_due_at(view.expiration);
+        }
     }
     oidc_deliver(clt);
 }

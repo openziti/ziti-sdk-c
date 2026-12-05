@@ -937,3 +937,38 @@ TEST_CASE("oidc-pop-a-cert-identity-that-did-not-ask-sends-no-csr", "[oidc][oidc
     REQUIRE(c.ev.certs.size() == 1);
     CHECK(c.ev.certs[0].cert == c.x509.cert); // the identity cert is what is chained
 }
+
+
+TEST_CASE("oidc-pop-a-failed-renewal-is-not-retried-at-once", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueHttpCerts(3600);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+    REQUIRE(c.clt.session_pair_src == OIDC_PAIR_HTTP);
+    REQUIRE(c.ev.certs.size() == 1);
+    const zt_x509 first = c.ev.certs[0];
+
+    // the cert is due and the controller keeps failing the request for a new one (a path it does not serve: 404)
+    server.issueHttpCerts(0);
+    c.clt.session_cert_rotate_at = 1;
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    authAndRefresh(c, 2);
+
+    // the token is delivered with the pair the client holds
+    REQUIRE(c.ev.certs.size() == 2);
+    CHECK(c.ev.certs[1].cert == first.cert);
+    CHECK(c.clt.session_pair.cert == first.cert);
+
+    // and nothing happens at once: a refresh that is armed for "now" would refresh, ask again, fail again, and deliver
+    // again, as fast as the controller answers
+    c.pumpFor(std::chrono::milliseconds(500));
+    CHECK(c.ev.tokens == 2);
+    CHECK(server.bodies(TOKEN_PATH).size() == 2);  // the code exchange and the one refresh
+    CHECK(server.certBodies().size() == 2);        // the first ask and the one renewal that failed
+    uv_timeval64_t now;
+    uv_gettimeofday(&now);
+    CHECK(c.clt.session_cert_rotate_at > now.tv_sec + 20); // the renewal is due later now
+    CHECK(uv_timer_get_due_in(c.clt.timer) >= 20000);      // and the next wake-up is not sooner
+}
