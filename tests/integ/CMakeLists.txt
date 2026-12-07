@@ -150,6 +150,7 @@ if (Python3_EXECUTABLE)
             )
             set_tests_properties(${test_name} PROPERTIES
                     TIMEOUT 600
+                    LABELS integ # ctest -L integ
                     DEPENDS "sample_enroll;IntegrationTests;echo-server"
                     RESOURCE_LOCK ziti-quickstart # the quickstart uses fixed ports: one run at a time
             )

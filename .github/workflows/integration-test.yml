@@ -117,17 +117,27 @@ jobs:
           cmake --build ./build --config RelWithDebInfo
         shell: bash
 
-      # quick_tests once (they do not use ziti), then one pytest-integ-<tag> per ziti release, each keeping its
-      # results in testdata/<tag>. ctest carries on after a failure, so a failing release does not hide the next.
-      - name: test
+      # Two steps, so that the run page shows which half failed. --no-tests=error: a label that matches
+      # nothing (e.g. pytest not found, so no integration tests registered) must not pass silently.
+      # quick tests: run once, they do not use ziti.
+      - name: quick tests
         working-directory: ./build
-        continue-on-error: false
         shell: bash
         run: |
-          ctest -C RelWithDebInfo -VV --no-compress-output --timeout 1200
+          ctest -C RelWithDebInfo -L quick --no-tests=error -VV --no-compress-output --timeout 1200
 
-      # Every release has the same test names: prefix the junit suites with the release, so that the one
-      # report below tells them apart.
+      # one pytest-integ-<tag> per ziti release, each keeping its results in testdata/<tag>. The script runs
+      # them one by one: the log lists them first, then has a collapsible group for each (verbose output),
+      # with its result line next to it. A failing release does not stop the next.
+      - name: integration tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: ./build
+        shell: bash
+        run: |
+          bash ../.github/scripts/run-ctest-groups.sh integ -C RelWithDebInfo --no-tests=error --timeout 1200
+
+      # Every release has the same test names: prefix the junit suites with the release, so that the
+      # integration tests report below tells them apart.
       - name: tag test results with the ziti version
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: ./build/tests/integ/testdata
@@ -138,16 +148,30 @@ jobs:
           done < "$ZITI_CLIS"
           find . -name '*.bak' -delete
 
-      - name: upload test summary
+      # One report per kind of test: each is its own section of the job summary and its own check run.
+      - name: quick tests report
         if: ${{ !cancelled() }}
         uses: mikepenz/action-junit-report@v6
         with:
+          check_name: quick tests (${{ matrix.spec.target }})
+          job_summary_text: 'Quick test results'
+          detailed_summary: 'true'
+          include_skipped: 'true'
+          check_retries: 'true'
+          group_suite: 'true'
+          report_paths: ${{ github.workspace }}/build/tests/TEST-quick_tests.xml
+
+      - name: integration tests report
+        if: ${{ !cancelled() }}
+        uses: mikepenz/action-junit-report@v6
+        with:
+          check_name: integration tests (${{ matrix.spec.target }})
           job_summary_text: 'Integration test results for ziti ${{ steps.ziti.outputs.versions }}'
           detailed_summary: 'true'
           include_skipped: 'true'
           check_retries: 'true'
           group_suite: 'true'
-          report_paths: ${{ github.workspace }}/build/tests/**/TEST-*.xml
+          report_paths: ${{ github.workspace }}/build/tests/integ/testdata/**/TEST-*.xml
 
       - name: integration tests bundle
         if: ${{ !cancelled() }}
