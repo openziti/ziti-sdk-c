@@ -5,7 +5,7 @@ on:
         ziti_versions:
           type: string
           required: false
-          default: '["maint-lts", "active-lts"]'
+          default: '["maint-lts", "active-lts", "v2.1"]'
           description: JSON array of the ziti versions to test against (active-lts, maint-lts, stable, or a tag or tag regex), built once and tested against each
 
   workflow_dispatch:
@@ -14,7 +14,7 @@ on:
             type: string
             required: true
             description: JSON array of the ziti versions to test against (active-lts, maint-lts, stable, or a tag or tag regex), built once and tested against each
-            default: '["maint-lts", "active-lts"]'
+            default: '["maint-lts", "active-lts", "v2.1"]'
 
 permissions:
   contents: read
