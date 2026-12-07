@@ -23,18 +23,31 @@ concurrency:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        ziti_version: [ 'v1.6', 'stable' ]
     uses: ./.github/workflows/integration-test.yml
-    with:
-      ziti_version: ${{ matrix.ziti_version }}
     permissions:
       contents: read
       checks: write
       id-token: write
+
+  # The one check for the branch ruleset to require, whatever the test and build matrices (targets, ziti versions)
+  # look like. It covers the tests and the builds that follow them. A required check that is skipped counts as
+  # passed, so this job runs even when they failed or were cancelled (the builds are skipped when the tests
+  # fail), and fails unless both succeeded.
+  test-summary:
+    name: Test summary
+    needs: [test, build]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: check the test and build results
+        shell: bash
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          echo "tests: ${TEST_RESULT}, builds: ${BUILD_RESULT}" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "${TEST_RESULT}" == "success" && "${BUILD_RESULT}" == "success" ]]
 
   build:
     needs: test
