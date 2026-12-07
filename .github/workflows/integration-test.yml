@@ -139,7 +139,7 @@ jobs:
       # Every release has the same test names: prefix the junit suites with the release, so that the
       # integration tests report below tells them apart.
       - name: tag test results with the ziti version
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && hashFiles('build/tests/integ/testdata/**/TEST-*.xml') != '' }}
         working-directory: ./build/tests/integ/testdata
         shell: bash
         run: |

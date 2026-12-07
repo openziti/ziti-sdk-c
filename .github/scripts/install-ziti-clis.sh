@@ -4,7 +4,9 @@
 #   install-ziti-clis.sh <install dir> <JSON array of version specs>
 #
 # A spec is what openziti/ziti/setup-cli takes as its `version`: "stable", "active-lts", "maint-lts",
-# or a release tag / tag regex such as "v1.6" or "2.0.[0-9]+$" (the latest matching release).
+# or a release tag / tag regex such as "v1.6" or "v2.0.[0-9]+$" (the latest matching release; pre-releases
+# included). The spec must be followed by "." or "-" or the end of the tag: "v2.1" matches v2.1.0-pre4 and v2.1.3,
+# not v2.10.0.
 # setup-cli cannot be used for this: it unpacks into one fixed directory, so it installs one version only,
 # and an action cannot be called once per element of a list.
 #
@@ -25,7 +27,7 @@ case "${RUNNER_OS:-$(uname -s)}" in
   *) echo "unsupported OS ${RUNNER_OS:-$(uname -s)}" >&2; exit 1 ;;
 esac
 arch=$(uname -m)
-if [[ $arch == x86_64 ]]; then arch=amd64; fi
+if [[ $arch == x86_64 ]]; then arch=amd64; elif [[ $arch == aarch64 ]]; then arch=arm64; fi
 ext=""
 if [[ $os == windows ]]; then ext=".exe"; fi
 
@@ -44,7 +46,7 @@ resolve() {
               --jq 'sort_by(.publishedAt) | .[] | select(.isPrerelease==false) | .tagName' | grep -E "^v${minor}\." | tail -1) || true ;;
     *)
       tag=$(gh release list --repo "$repo" --limit 200 --json tagName,publishedAt \
-              --jq 'sort_by(.publishedAt) | .[].tagName' | grep -E "^${spec}" | tail -1) || true ;;
+              --jq 'sort_by(.publishedAt) | .[].tagName' | grep -E "^${spec}([.-]|\$)" | tail -1) || true ;;
   esac
   if [[ -z $tag ]]; then echo "no release matches ${spec}" >&2; return 1; fi
   echo "$tag"
