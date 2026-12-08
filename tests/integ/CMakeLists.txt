@@ -1,15 +1,18 @@
 find_package(OpenSSL REQUIRED)
 
-# The pytest integration tests run once per ziti CLI, each run with its own testdata dir: three parallel lists,
-# the test name, the testdata dir and the ziti CLI of every run.
+# The pytest integration tests run once per ziti CLI, each run with its own testdata dir: four parallel lists,
+# the test name, the testdata dir, the ziti CLI and the legacy flag of every run.
 # By default that is one run, pytest-integ, with the ziti on PATH. ZITI_CLI_LIST is a file with a
 # "<name> <path to ziti>" line per ziti to test against instead, e.g. several releases installed side by side:
 # each becomes a test pytest-integ-<name> that keeps its results in testdata/<name>.
+# A name that ends in "-legacy" (e.g. "v1.6.23-legacy") is a run of that ziti with INTEG_LEGACY_AUTH=1: the
+# quickstart fixture (conftest.py) then removes the OIDC api from the controller, so the SDK logs in the legacy way.
 set(ZITI_CLI_LIST "" CACHE FILEPATH "file with a '<name> <path to ziti>' line per ziti to run the integration tests against")
 set(INTEG_TEST_DATA_DIR "${CMAKE_CURRENT_BINARY_DIR}/testdata")
 set(integ_tests)
 set(integ_data_dirs)
 set(integ_clis)
+set(integ_legacy) # 0 or 1 per run: a CMake list cannot hold an empty element
 if (ZITI_CLI_LIST)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ZITI_CLI_LIST}")
     file(STRINGS "${ZITI_CLI_LIST}" ziti_cli_lines)
@@ -20,9 +23,14 @@ if (ZITI_CLI_LIST)
             if (NOT EXISTS "${cli_path}")
                 message(FATAL_ERROR "ZITI_CLI_LIST ${ZITI_CLI_LIST}: ${cli_name}: no ziti at ${cli_path}")
             endif ()
+            set(cli_legacy 0)
+            if (cli_name MATCHES "-legacy$")
+                set(cli_legacy 1)
+            endif ()
             list(APPEND integ_tests "pytest-integ-${cli_name}")
             list(APPEND integ_data_dirs "${INTEG_TEST_DATA_DIR}/${cli_name}")
             list(APPEND integ_clis "${cli_path}")
+            list(APPEND integ_legacy ${cli_legacy})
         endif ()
     endforeach ()
     if (NOT integ_tests)
@@ -39,6 +47,7 @@ else ()
     list(APPEND integ_tests pytest-integ)
     list(APPEND integ_data_dirs "${INTEG_TEST_DATA_DIR}")
     list(APPEND integ_clis "${ZITI_CLI}")
+    list(APPEND integ_legacy 0)
 endif ()
 
 set(qs_home ${CMAKE_CURRENT_BINARY_DIR}/qs-home)
@@ -139,8 +148,8 @@ if (Python3_EXECUTABLE)
             configure_file(${f} "${CMAKE_CURRENT_BINARY_DIR}/tests/${f}" COPYONLY)
         endforeach ()
 
-        # env.in is filled in with run_data_dir and run_cli
-        foreach (test_name run_data_dir run_cli IN ZIP_LISTS integ_tests integ_data_dirs integ_clis)
+        # env.in is filled in with run_data_dir, run_cli and run_legacy_auth
+        foreach (test_name run_data_dir run_cli run_legacy_auth IN ZIP_LISTS integ_tests integ_data_dirs integ_clis integ_legacy)
             file(MAKE_DIRECTORY ${run_data_dir})
             configure_file(env.in ${test_name}-env.in @ONLY)
             file(GENERATE OUTPUT "${run_data_dir}/env.$<CONFIG>"
