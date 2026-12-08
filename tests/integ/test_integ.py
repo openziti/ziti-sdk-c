@@ -79,7 +79,7 @@ def run_catch_test(env, tmp_path, tag="", test="", ):
 def test_basic(tmp_path):
     run_catch_test({}, tmp_path, "basic")
 
-@pytest.mark.parametrize("tag", ["auth","controller"])
+@pytest.mark.parametrize("tag", [pytest.param("auth", marks=pytest.mark.requires_oidc), "controller"])
 def test_identity(enrolled_identities, tmp_path, tag):
     run_catch_test(enrolled_identities, tmp_path, tag)
 

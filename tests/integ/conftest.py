@@ -20,9 +20,11 @@ import logging
 import os
 import re
 import secrets
+import ssl
 import subprocess
 import threading
 import time
+import urllib.request
 from semver import Version
 
 import pytest
@@ -55,6 +57,54 @@ def compute_kid(cert_path):
     return hashlib.sha1(result.stdout).hexdigest()
 
 
+def legacy_auth() -> bool:
+    """True when the quickstart is to run without the controller's OIDC api (INTEG_LEGACY_AUTH), so the SDK logs in the legacy way."""
+    return os.environ.get("INTEG_LEGACY_AUTH", "0") not in ("", "0")
+
+
+_OIDC_BINDING = re.compile(r"^([ \t]*)-[ \t]+binding:[ \t]*edge-oidc[ \t]*$")
+
+
+def strip_oidc_binding(yaml_text: str) -> str:
+    """Remove the ``edge-oidc`` item from the ``apis`` of a controller config (``ctrl.yaml``).
+
+    Line based, so comments and line endings stay as they are: an item is the ``- binding: edge-oidc`` line and the
+    non-blank lines indented deeper than its dash (its ``options``). Raises ValueError when there is none: a controller
+    that still has the binding would make a legacy run test OIDC.
+    """
+    kept = []
+    item_indent = None  # indent of the dash of the item being dropped
+    removed = 0
+    for line in yaml_text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        if item_indent is not None:
+            if body.strip() and len(body) - len(body.lstrip(" \t")) > item_indent:
+                continue
+            item_indent = None
+        match = _OIDC_BINDING.match(body)
+        if match:
+            item_indent = len(match.group(1))
+            removed += 1
+            continue
+        kept.append(line)
+    if not removed:
+        raise ValueError("no 'edge-oidc' binding found in ctrl.yaml")
+    return "".join(kept)
+
+
+def remove_oidc_binding_from_file(path: str) -> None:
+    """Take the ``edge-oidc`` binding out of the controller config at ``path``.
+
+    The file is written only once the new text is known: when there is no binding to remove (ValueError), it stays as
+    it was, which is what tells why the config does not look as expected.
+    """
+    with open(path, newline="") as f:  # newline="": leave the line endings alone
+        text = f.read()
+    stripped = strip_oidc_binding(text)
+    with open(path, "w", newline="") as f:
+        f.write(stripped)
+
+
 # ---------------------------------------------------------------------------
 # Session-scoped fixtures
 # ---------------------------------------------------------------------------
@@ -82,6 +132,13 @@ def require_ziti(ziti_version, request):
         if not ziti_version.match(req_ver):
             pytest.skip(f"Skipped because ziti version is {ziti_version} does not match {req_ver}")
 
+
+@pytest.fixture(autouse=True)
+def require_oidc(request):
+    """Skip a test marked ``requires_oidc`` when the quickstart runs without the controller's OIDC api."""
+    if request.node.get_closest_marker("requires_oidc") and legacy_auth():
+        pytest.skip("the controller has no OIDC api (INTEG_LEGACY_AUTH)")
+
 @pytest.fixture(scope="session")
 def quickstart_home(tmp_path_factory):
     path = tmp_path_factory.mktemp("qs_root")
@@ -89,48 +146,104 @@ def quickstart_home(tmp_path_factory):
     return path.__fspath__()
 
 
-@pytest.fixture(scope="session")
-def quickstart(tmp_path_factory, quickstart_home):
-    """Start ``ziti edge quickstart`` and wait for it to become ready."""
+QS_CTRL_URL = "https://127.0.0.1:1280"  # the controller of the quickstart below
+LEGACY_ROUTER_NAME = "quickstart-router"
+
+
+def start_quickstart(home, log_mode, router_name=None):
+    """Start ``ziti edge quickstart`` on ``home`` and wait for it to become ready.
+
+    Its output goes to ``<home>/qs.log``, opened with ``log_mode``. ``router_name`` pins the name of the router
+    (ZITI_ROUTER_NAME): quickstart makes one up from a random id, and a restart on the same home would then look for
+    the config of a router that does not exist.
+    """
+    env = os.environ.copy()
+    if router_name:
+        env["ZITI_ROUTER_NAME"] = router_name
 
     proc = subprocess.Popen(
         [ziti_executable, "edge", "quickstart",
-         "--home", quickstart_home,
+         "--home", home,
          "--ctrl-address=127.0.0.1",
          "--router-address=127.0.0.1"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        env=env,
     )
 
     ready = threading.Event()
 
-    qs_log = f"{quickstart_home}/qs.log"
+    proc.qs_log = f"{home}/qs.log"
     def _reader():
-        with open(qs_log, "wt") as log:
+        with open(proc.qs_log, log_mode) as log:
             for line in proc.stdout:
                 log.write(line)
                 if "controller and router started" in line:
                     ready.set()
 
-    t = threading.Thread(target=_reader, daemon=True)
-    t.start()
+    proc.log_reader = threading.Thread(target=_reader, daemon=True)
+    proc.log_reader.start()
 
     if not ready.wait(timeout=300):
         proc.kill()
         pytest.fail("quickstart did not become ready within 300s")
+    return proc
 
-    yield proc
 
+def stop_quickstart(proc):
+    """Stop the quickstart and wait until it is gone, so that its ports are free again."""
     proc.terminate()
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-    with open(qs_log, "at") as log:
+    # the reader must be done before anything else writes to the log
+    proc.log_reader.join(timeout=5)
+    with open(proc.qs_log, "at") as log:
         print(f"quickstart process exited with code {proc.returncode}", file=log)
 
+
+def controller_capabilities():
+    """The capabilities the quickstart controller reports on its version endpoint (its certificate is self signed)."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with urllib.request.urlopen(f"{QS_CTRL_URL}/edge/client/v1/version", context=context, timeout=30) as response:
+        return json.load(response)["data"].get("capabilities") or []
+
+
+@pytest.fixture(scope="session")
+def quickstart(tmp_path_factory, quickstart_home):
+    """Start ``ziti edge quickstart`` and wait for it to become ready.
+
+    With INTEG_LEGACY_AUTH the controller must come up without its OIDC api, so that the SDK picks the legacy login
+    (it does so only for a controller that does not report OIDC_AUTH). quickstart cannot be told to leave OIDC out,
+    but it only writes ``ctrl.yaml`` on the first start of a home and reuses it afterwards: start, stop, take the
+    ``edge-oidc`` binding out of ``ctrl.yaml``, start again.
+    """
+    if not legacy_auth():
+        proc = start_quickstart(quickstart_home, "wt")
+    else:
+        proc = start_quickstart(quickstart_home, "wt", LEGACY_ROUTER_NAME)
+        stop_quickstart(proc)
+
+        remove_oidc_binding_from_file(os.path.join(quickstart_home, "ctrl.yaml"))
+
+        proc = start_quickstart(quickstart_home, "at", LEGACY_ROUTER_NAME)
+        try:
+            capabilities = controller_capabilities()
+        except BaseException:
+            stop_quickstart(proc)
+            raise
+        if "OIDC_AUTH" in capabilities:
+            stop_quickstart(proc)
+            pytest.fail(f"INTEG_LEGACY_AUTH is set but the controller still reports OIDC_AUTH: {capabilities}")
+
+    yield proc
+
+    stop_quickstart(proc)
 
 
 @pytest.fixture(scope="session")

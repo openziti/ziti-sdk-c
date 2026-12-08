@@ -19,7 +19,7 @@ import re
 import pytest
 
 from test_integ import run_catch_test
-from conftest import ziti_edge
+from conftest import legacy_auth, ziti_edge
 
 @pytest.mark.require_ziti('>=2.0.0')
 def test_totp_auth(client_identity, tmp_path):
@@ -34,6 +34,11 @@ def test_totp_auth(client_identity, tmp_path):
     run_catch_test(env, tmp_path, test="oidc-totp")
 
 
+# A bug of the legacy login, not a need of OIDC: the legacy api session of the controller (v1.6.23 and main) has no
+# `isTotpEnrolled` in its auth query, so the SDK tells an enrolled identity to enroll (ziti_auth_enroll_totp) instead of
+# to give a code. strict: once this passes in legacy mode it is fixed, and the mark has to go.
+@pytest.mark.xfail(legacy_auth(), strict=True,
+                   reason="a legacy login of an identity enrolled in TOTP is asked to enroll, not for a code")
 def test_mfa_enrolled(client_identity, tmp_path):
     env = dict()
     env['test_client']=client_identity['path']
