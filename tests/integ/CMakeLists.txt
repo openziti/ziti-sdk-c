@@ -143,6 +143,7 @@ if (Python3_EXECUTABLE)
     if (EXISTS "${PYTEST_EXECUTABLE}")
         file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
         file(GLOB test_scripts RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "*.py" "pytest.toml")
+        list(FILTER test_scripts EXCLUDE REGEX "^install-ziti-clis\\.py$") # not a test: it makes the ZITI_CLI_LIST file
         foreach (f ${test_scripts})
             message(NOTICE "found test script: ${f}")
             configure_file(${f} "${CMAKE_CURRENT_BINARY_DIR}/tests/${f}" COPYONLY)

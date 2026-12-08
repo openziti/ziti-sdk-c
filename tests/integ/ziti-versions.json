@@ -1,0 +1,5 @@
+{
+  "maint-lts": ["oidc", "legacy"],
+  "active-lts": ["oidc"],
+  "v2.1": ["oidc"]
+}
