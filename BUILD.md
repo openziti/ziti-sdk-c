@@ -166,9 +166,9 @@ To test another version or mode, add it to the file, nothing else changes.
   `tests/integ/conftest.py` gets there by starting the controller, stopping it, removing the `edge-oidc` binding from its
   `ctrl.yaml` and starting it again, and fails the run if the controller still reports `OIDC_AUTH` after that. The
   pytest run gets `INTEG_LEGACY_AUTH=1` in its environment, which `tests/integ/CMakeLists.txt` sets for a name that ends
-  in `-legacy`. Tests that need the OIDC API are marked `requires_oidc` and are skipped in this mode, and
-  `test_mfa_enrolled` is an expected failure (a legacy login of an identity enrolled in TOTP is asked to enroll, not
-  for a code). Only a v1.6 controller has been checked in this mode.
+  in `-legacy`. Tests that need the OIDC API are marked `requires_oidc` and are skipped in this mode, and the
+  `mfa-enrolled` case (`tests/integ/oidc-tests.cpp`) expects what a legacy login of an identity enrolled in TOTP gets
+  today, a request to enroll and not for a code. Only a v1.6 controller has been checked in this mode.
 
 ## Linting
 
