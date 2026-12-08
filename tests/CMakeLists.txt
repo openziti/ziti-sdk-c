@@ -78,6 +78,7 @@ target_link_libraries(all_tests
 
 include(CTest)
 add_test(quick_tests all_tests -d yes "~[integ]~[metrics]" -r junit::out=TEST-quick_tests.xml -r console)
+set_tests_properties(quick_tests PROPERTIES LABELS quick) # ctest -L quick
 if (ziti_ASAN AND APPLE)
     # libc++ annotates the growth of a std::vector for AddressSanitizer, and the Catch2 package is not instrumented:
     # its XML writer (the JUnit report) keeps its open tags in a std::vector<std::string>, grown by the instrumented

@@ -1,11 +1,45 @@
 find_package(OpenSSL REQUIRED)
 
-find_program(ZITI_CLI NAMES ziti)
-if (NOT ZITI_CLI)
-    message(WARNING "ziti cli was not found: integration testing is not possible")
-    return()
+# The pytest integration tests run once per ziti CLI, each run with its own testdata dir: three parallel lists,
+# the test name, the testdata dir and the ziti CLI of every run.
+# By default that is one run, pytest-integ, with the ziti on PATH. ZITI_CLI_LIST is a file with a
+# "<name> <path to ziti>" line per ziti to test against instead, e.g. several releases installed side by side:
+# each becomes a test pytest-integ-<name> that keeps its results in testdata/<name>.
+set(ZITI_CLI_LIST "" CACHE FILEPATH "file with a '<name> <path to ziti>' line per ziti to run the integration tests against")
+set(INTEG_TEST_DATA_DIR "${CMAKE_CURRENT_BINARY_DIR}/testdata")
+set(integ_tests)
+set(integ_data_dirs)
+set(integ_clis)
+if (ZITI_CLI_LIST)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ZITI_CLI_LIST}")
+    file(STRINGS "${ZITI_CLI_LIST}" ziti_cli_lines)
+    foreach (line IN LISTS ziti_cli_lines)
+        if (line MATCHES "^([^ ]+) (.+)$")
+            set(cli_name "${CMAKE_MATCH_1}")
+            set(cli_path "${CMAKE_MATCH_2}")
+            if (NOT EXISTS "${cli_path}")
+                message(FATAL_ERROR "ZITI_CLI_LIST ${ZITI_CLI_LIST}: ${cli_name}: no ziti at ${cli_path}")
+            endif ()
+            list(APPEND integ_tests "pytest-integ-${cli_name}")
+            list(APPEND integ_data_dirs "${INTEG_TEST_DATA_DIR}/${cli_name}")
+            list(APPEND integ_clis "${cli_path}")
+        endif ()
+    endforeach ()
+    if (NOT integ_tests)
+        message(FATAL_ERROR "no '<name> <path to ziti>' lines in ZITI_CLI_LIST ${ZITI_CLI_LIST}")
+    endif ()
+    message(NOTICE "ziti clis: ${integ_clis}")
+else ()
+    find_program(ZITI_CLI NAMES ziti)
+    if (NOT ZITI_CLI)
+        message(WARNING "ziti cli was not found: integration testing is not possible")
+        return()
+    endif ()
+    message(NOTICE "ziti cli: ${ZITI_CLI}")
+    list(APPEND integ_tests pytest-integ)
+    list(APPEND integ_data_dirs "${INTEG_TEST_DATA_DIR}")
+    list(APPEND integ_clis "${ZITI_CLI}")
 endif ()
-message(NOTICE "ziti cli: ${ZITI_CLI}")
 
 set(qs_home ${CMAKE_CURRENT_BINARY_DIR}/qs-home)
 set(test_client_jwt ${qs_home}/test-client.jwt)
@@ -98,8 +132,6 @@ if (Python3_EXECUTABLE)
     find_program(PYTEST_EXECUTABLE NAMES pytest PATHS "${INTEG_VENV_DIR}/bin" "${INTEG_VENV_DIR}/Scripts" NO_DEFAULT_PATH)
     message(NOTICE "pytest: ${PYTEST_EXECUTABLE}")
     if (EXISTS "${PYTEST_EXECUTABLE}")
-        set(INTEG_TEST_DATA_DIR "${CMAKE_CURRENT_BINARY_DIR}/testdata")
-
         file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
         file(GLOB test_scripts RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}" "*.py" "pytest.toml")
         foreach (f ${test_scripts})
@@ -107,26 +139,33 @@ if (Python3_EXECUTABLE)
             configure_file(${f} "${CMAKE_CURRENT_BINARY_DIR}/tests/${f}" COPYONLY)
         endforeach ()
 
-        file(MAKE_DIRECTORY ${INTEG_TEST_DATA_DIR})
-        configure_file(env.in env.in @ONLY)
-        file(GENERATE OUTPUT "${INTEG_TEST_DATA_DIR}/env.$<CONFIG>"
-                INPUT ${CMAKE_CURRENT_BINARY_DIR}/env.in)
-        add_test(NAME pytest-integ
-                COMMAND ${PYTEST_EXECUTABLE} -v --setup-show
-                --basetemp ${INTEG_TEST_DATA_DIR}/temp
-                --envfile ${INTEG_TEST_DATA_DIR}/env.$<CONFIG>
-                --junitxml=${INTEG_TEST_DATA_DIR}/TEST-integration-tests.xml
-                "${CMAKE_CURRENT_BINARY_DIR}/tests"
-                WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-        )
-        set_tests_properties(pytest-integ PROPERTIES
-                TIMEOUT 600
-                DEPENDS "sample_enroll;IntegrationTests;echo-server"
-        )
+        # env.in is filled in with run_data_dir and run_cli
+        foreach (test_name run_data_dir run_cli IN ZIP_LISTS integ_tests integ_data_dirs integ_clis)
+            file(MAKE_DIRECTORY ${run_data_dir})
+            configure_file(env.in ${test_name}-env.in @ONLY)
+            file(GENERATE OUTPUT "${run_data_dir}/env.$<CONFIG>"
+                    INPUT ${CMAKE_CURRENT_BINARY_DIR}/${test_name}-env.in)
+            add_test(NAME ${test_name}
+                    COMMAND ${PYTEST_EXECUTABLE} -v --setup-show
+                    --basetemp ${run_data_dir}/temp
+                    --envfile ${run_data_dir}/env.$<CONFIG>
+                    --junitxml=${run_data_dir}/TEST-integration-tests.xml
+                    "${CMAKE_CURRENT_BINARY_DIR}/tests"
+                    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+            )
+            set_tests_properties(${test_name} PROPERTIES
+                    TIMEOUT 600
+                    LABELS integ # ctest -L integ
+                    DEPENDS "sample_enroll;IntegrationTests;echo-server"
+                    RESOURCE_LOCK ziti-quickstart # the quickstart uses fixed ports: one run at a time
+            )
+        endforeach ()
 
+        list(GET integ_clis 0 first_cli)
+        list(GET integ_data_dirs 0 first_data_dir)
         add_custom_target(run-quickstart
                 COMMENT "start ziti quickstart for manual testing"
-                COMMAND ${ZITI_CLI} edge quickstart --home ${INTEG_TEST_DATA_DIR}/temp/qs_rootcurrent
+                COMMAND ${first_cli} edge quickstart --home ${first_data_dir}/temp/qs_rootcurrent
                 USES_TERMINAL
         )
     endif ()

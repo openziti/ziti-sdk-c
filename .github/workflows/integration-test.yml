@@ -2,19 +2,19 @@ name: CI Test
 on:
   workflow_call:
     inputs:
-        ziti_version:
+        ziti_versions:
           type: string
-          required: true
-          default: 'stable'
-          description: ziti network version to test against
+          required: false
+          default: '["maint-lts", "active-lts", "v2.1"]'
+          description: JSON array of the ziti versions to test against (active-lts, maint-lts, stable, or a tag or tag regex), built once and tested against each
 
   workflow_dispatch:
     inputs:
-        ziti_version:
+        ziti_versions:
             type: string
             required: true
-            description: ziti network version to test against
-            default: 'stable'
+            description: JSON array of the ziti versions to test against (active-lts, maint-lts, stable, or a tag or tag regex), built once and tested against each
+            default: '["maint-lts", "active-lts", "v2.1"]'
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
       contents: read
       checks: write
       id-token: write # test_github_oidc.py logs in with the GitHub token of the job
-    name: ${{ matrix.spec.target }}-test-${{ inputs.ziti_version }}
+    name: ${{ matrix.spec.target }}-test
     runs-on: ${{ matrix.spec.runner }}
     env:
       BUILD_NUMBER: ${{ github.run_number }}
@@ -69,10 +69,19 @@ jobs:
           echo "CI_CACHE=${CI_CACHE}" >> $GITHUB_ENV
           echo "VCPKG_BINARY_SOURCES=${VCPKG_BINARY_SOURCES}" >> $GITHUB_ENV
 
-      - uses: openziti/ziti/setup-cli@main
+      # The build does not depend on the ziti version: install every requested CLI side by side, build once,
+      # and run the integration tests against each. The list is in $ZITI_CLIS, one "<tag> <path>" line per CLI;
+      # cmake registers a pytest-integ-<tag> test for each line.
+      - name: install ziti CLIs
         id: ziti
-        with:
-          version: ${{ inputs.ziti_version }}
+        shell: bash
+        env:
+          ZITI_VERSIONS: ${{ inputs.ziti_versions }}
+        run: |
+          tmp="${RUNNER_TEMP//\\//}"
+          bash .github/scripts/install-ziti-clis.sh "$tmp/ziti-clis" "$ZITI_VERSIONS" > "$tmp/ziti-clis.txt"
+          echo "ZITI_CLIS=$tmp/ziti-clis.txt" >> "$GITHUB_ENV"
+          echo "versions=$(awk '{print $1}' "$tmp/ziti-clis.txt" | paste -sd, -)" >> "$GITHUB_OUTPUT"
 
       - uses: lukka/get-cmake@latest
 
@@ -95,7 +104,7 @@ jobs:
           if [[ "${{ runner.os }}" != "Windows" ]]; then
             ASAN_ARG="-Dziti_ASAN=ON"
           fi
-          cmake --preset ci-${{ matrix.spec.target }} ${ASAN_ARG} -B ./build
+          cmake --preset ci-${{ matrix.spec.target }} ${ASAN_ARG} -DZITI_CLI_LIST="${ZITI_CLIS}" -B ./build
 
       - uses: actions/cache/save@v6
         with:
@@ -103,33 +112,72 @@ jobs:
           path: ${{ env.CI_CACHE }}
 
       - name: build CMake
+        id: build
         run: |
           cmake --build ./build --config RelWithDebInfo
         shell: bash
 
-      - name: test
+      # Two steps, so that the run page shows which half failed. --no-tests=error: a label that matches
+      # nothing (e.g. pytest not found, so no integration tests registered) must not pass silently.
+      # quick tests: run once, they do not use ziti.
+      - name: quick tests
         working-directory: ./build
-        continue-on-error: false
         shell: bash
         run: |
-          ctest -C RelWithDebInfo -VV --no-compress-output --timeout 1200
+          ctest -C RelWithDebInfo -L quick --no-tests=error -VV --no-compress-output --timeout 1200
 
-      - name: upload test summary
+      # one pytest-integ-<tag> per ziti release, each keeping its results in testdata/<tag>. The script runs
+      # them one by one: the log lists them first, then has a collapsible group for each (verbose output),
+      # with its result line next to it. A failing release does not stop the next.
+      - name: integration tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        working-directory: ./build
+        shell: bash
+        run: |
+          bash ../.github/scripts/run-ctest-groups.sh integ -C RelWithDebInfo --no-tests=error --timeout 1200
+
+      # Every release has the same test names: prefix the junit suites with the release, so that the
+      # integration tests report below tells them apart.
+      - name: tag test results with the ziti version
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && hashFiles('build/tests/integ/testdata/**/TEST-*.xml') != '' }}
+        working-directory: ./build/tests/integ/testdata
+        shell: bash
+        run: |
+          while read -r tag _; do
+            find "$tag" -name 'TEST-*.xml' -exec sed -i.bak -e "s|<testsuite name=\"|<testsuite name=\"[ziti ${tag}] |g" {} +
+          done < "$ZITI_CLIS"
+          find . -name '*.bak' -delete
+
+      # One report per kind of test: each is its own section of the job summary and its own check run.
+      - name: quick tests report
         if: ${{ !cancelled() }}
         uses: mikepenz/action-junit-report@v6
         with:
-          job_summary_text: 'Integration test results for ${{ steps.ziti.outputs.version }}'
+          check_name: quick tests (${{ matrix.spec.target }})
+          job_summary_text: 'Quick test results'
           detailed_summary: 'true'
           include_skipped: 'true'
           check_retries: 'true'
           group_suite: 'true'
-          report_paths: ${{ github.workspace }}/build/tests/**/TEST-*.xml
+          report_paths: ${{ github.workspace }}/build/tests/TEST-quick_tests.xml
+
+      - name: integration tests report
+        if: ${{ !cancelled() }}
+        uses: mikepenz/action-junit-report@v6
+        with:
+          check_name: integration tests (${{ matrix.spec.target }})
+          job_summary_text: 'Integration test results for ziti ${{ steps.ziti.outputs.versions }}'
+          detailed_summary: 'true'
+          include_skipped: 'true'
+          check_retries: 'true'
+          group_suite: 'true'
+          report_paths: ${{ github.workspace }}/build/tests/integ/testdata/**/TEST-*.xml
 
       - name: integration tests bundle
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.spec.target }}-${{ steps.ziti.outputs.version }}-integ-testdata
+          name: ${{ matrix.spec.target }}-integ-testdata
           path: |
             ./build/tests/**/testdata/**/*
             !./build/tests/**/testdata/**/*current/*
