@@ -447,10 +447,9 @@ static void failed_auth_req(auth_req *req, const char *error) {
     }
 
     if (req->elr) {
+        // ext_done runs for the cancelled job too (with UV_ECANCELED) and is the only place that frees elr
         req->elr->err = ECANCELED;
-        if (uv_cancel((uv_req_t *) &req->elr->wr) == 0) {
-            free(req->elr);
-        }
+        uv_cancel((uv_req_t *) &req->elr->wr);
     }
 
     free_auth_req(req);
