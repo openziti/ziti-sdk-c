@@ -115,6 +115,8 @@ struct ziti_ctx {
 
     tls_context *tlsCtx;
     struct tls_credentials id_creds;
+    // the client of the controller for the extension of the identity cert, NULL unless one is under way
+    struct cert_ext_client_s *cert_ext_client;
 
     bool closing;
     bool enabled;

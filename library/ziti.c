@@ -24,6 +24,7 @@
 #include <ext_oidc.h>
 
 #include "deadline.h"
+#include "cert_ext_client.h"
 #include "oidc.h"
 #include "utils.h"
 #include "zt_internal.h"
@@ -93,6 +94,8 @@ static void update_identity_data(ziti_identity_data *data, const ziti_error *err
 static int ztx_init_controller(ziti_context ztx);
 
 static void api_session_cb(ziti_api_session *, const ziti_error *, void *);
+
+static void ztx_close_cert_ext_client(ziti_context ztx);
 
 static volatile uint32_t ztx_seq;
 
@@ -798,6 +801,7 @@ static void ziti_stop_internal(ziti_context ztx, void *data) {
         ziti_send_event(ztx, &ev);
         free_ziti_service_array(&ev.service.removed);
 
+        ztx_close_cert_ext_client(ztx);
         ziti_ctrl_cancel(ztx_get_controller(ztx));
         ztx_set_unauthenticated(ztx, NULL);
         update_ctrl_status(ztx, ZITI_DISABLED, ziti_errorstr(ZITI_DISABLED));
@@ -2847,8 +2851,34 @@ ziti_channel_t * ztx_get_channel(ziti_context ztx, const ziti_edge_router *er) {
     return ch;
 }
 
+// The controller wants the identity cert on the extension of it and on its verification, and refuses them with the
+// session pair that the client of the controller presents (see cert_ext_client.h): they go out on a client of their own,
+// whose TLS context has the identity cert, from the first request to the end of the verification. It is for the
+// authenticator that is extended.
+static bool ztx_open_cert_ext_client(ziti_context ztx, const char *authenticator_id) {
+    tls_context *tls = NULL;
+    if (load_tls(&ztx->config, &tls, NULL) != ZITI_OK) {
+        ZTX_LOG(WARN, "failed to create the TLS context for the extension of the identity certificate");
+        return false;
+    }
+    // the key and the cert are borrowed, as the other contexts have them
+    if (tls->set_own_cert(tls, ztx->id_creds.key, ztx->id_creds.cert) != 0 ||
+        cert_ext_client_open(ztx_get_controller(ztx), tls, authenticator_id, &ztx->cert_ext_client) != ZITI_OK) {
+        ZTX_LOG(WARN, "failed to set up the client for the extension of the identity certificate");
+        tls->free_ctx(tls);
+        return false;
+    }
+    return true;
+}
+
+// the client is gone from the context before it is closed: the requests it fails call back, and may get here again
+static void ztx_close_cert_ext_client(ziti_context ztx) {
+    cert_ext_client_t *clt = ztx->cert_ext_client;
+    ztx->cert_ext_client = NULL;
+    cert_ext_client_close(clt);
+}
+
 struct cert_ext_req {
-    cstr auth_id;
     ziti_context ztx;
     ziti_extend_cert_authenticator_resp *cert_resp;
     tlsuv_certificate_t new_cert;
@@ -2857,6 +2887,9 @@ struct cert_ext_req {
 static void cert_verify_cb(void *r, const ziti_error *err, void *ctx) {
     struct cert_ext_req *req = ctx;
     ziti_context ztx = req->ztx;
+
+    // the verification is the last request, and the identity cert is replaced below
+    ztx_close_cert_ext_client(ztx);
     if (err) {
         ZTX_LOG(ERROR, "failed to verify extended identity certificate: %s", err->message);
         goto done;
@@ -2886,7 +2919,6 @@ static void cert_verify_cb(void *r, const ziti_error *err, void *ctx) {
 
     done:
     if (req->new_cert) req->new_cert->free(req->new_cert);
-    cstr_drop(&req->auth_id);
     free_ziti_extend_cert_authenticator_resp_ptr(req->cert_resp);
     free(req);
 }
@@ -2896,7 +2928,7 @@ static void cert_extend_cb(ziti_extend_cert_authenticator_resp *resp, const ziti
     ziti_context ztx = req->ztx;
     if (err) {
         ZTX_LOG(ERROR, "failed to extend identity certificate: %s", err->message);
-        cstr_drop(&req->auth_id);
+        ztx_close_cert_ext_client(ztx);
         free(req);
         return;
     }
@@ -2904,17 +2936,15 @@ static void cert_extend_cb(ziti_extend_cert_authenticator_resp *resp, const ziti
     assert(resp);
     if (ztx->tlsCtx->load_cert(&req->new_cert, resp->client_cert_pem, strlen(resp->client_cert_pem)) != 0) {
         ZTX_LOG(ERROR, "failed to parse new certificate");
+        ztx_close_cert_ext_client(ztx);
         free_ziti_extend_cert_authenticator_resp_ptr(resp);
-        cstr_drop(&req->auth_id);
         free(req);
         return;
     }
 
     ZTX_LOG(INFO, "successfully generated extended cert");
     req->cert_resp = resp;
-    ziti_ctrl_verify_extend_cert_authenticator(
-            ztx_get_controller(ztx), cstr_str(&req->auth_id),
-            resp->client_cert_pem, cert_verify_cb, req);
+    cert_ext_client_verify(ztx->cert_ext_client, resp->client_cert_pem, cert_verify_cb, req);
 
 }
 
@@ -2973,6 +3003,12 @@ extend:
         ZTX_LOG(WARN, "key roll requested, but not yet supported");
     }
 
+    // its client is open from the request to the end of the verification: the one that is on its way is not asked twice
+    if (ztx->cert_ext_client != NULL) {
+        ZTX_LOG(DEBUG, "the identity certificate is being extended already");
+        goto done;
+    }
+
     if (ztx->tlsCtx->generate_csr_to_pem(ztx->id_creds.key, &csr, &len, "O", "OpenZiti",
                                          "DC", ztx->config.controller_url,
                                          "CN", api_sess->identity_id,
@@ -2981,14 +3017,15 @@ extend:
         goto done;
     }
 
+    if (!ztx_open_cert_ext_client(ztx, api_sess->authenticator_id)) {
+        goto done;
+    }
+
     NEWP(ext_req, struct cert_ext_req);
-    ext_req->auth_id = cstr_from(api_sess->authenticator_id);
     ext_req->ztx = ztx;
 
     api_sess = NULL;
-    ziti_ctrl_extend_cert_authenticator(ztx_get_controller(ztx),
-                                        cstr_str(&ext_req->auth_id), csr,
-                                        cert_extend_cb, ext_req);
+    cert_ext_client_extend(ztx->cert_ext_client, csr, cert_extend_cb, ext_req);
 
 done:
     free(csr);
