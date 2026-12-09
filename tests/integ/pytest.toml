@@ -1,3 +1,6 @@
 [pytest]
-markers = ["require_ziti: mark test as requiring version of ziti to run"]
+markers = [
+    "require_ziti: mark test as requiring version of ziti to run",
+    "requires_oidc: mark test as needing the controller's /oidc API, skipped when INTEG_LEGACY_AUTH is set",
+]
 

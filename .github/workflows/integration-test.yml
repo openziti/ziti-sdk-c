@@ -5,16 +5,16 @@ on:
         ziti_versions:
           type: string
           required: false
-          default: '["maint-lts", "active-lts", "v2.1"]'
-          description: JSON array of the ziti versions to test against (active-lts, maint-lts, stable, or a tag or tag regex), built once and tested against each
+          default: ''
+          description: a JSON object of the ziti versions to test against (active-lts, maint-lts, stable, or a tag or tag regex), each with the list of modes to test it in (oidc, legacy), to use instead of tests/integ/ziti-versions.json; leave it empty to read the file
 
   workflow_dispatch:
     inputs:
         ziti_versions:
             type: string
-            required: true
-            description: JSON array of the ziti versions to test against (active-lts, maint-lts, stable, or a tag or tag regex), built once and tested against each
-            default: '["maint-lts", "active-lts", "v2.1"]'
+            required: false
+            default: ''
+            description: a JSON object of the ziti versions to test against (active-lts, maint-lts, stable, or a tag or tag regex), each with the list of modes to test it in (oidc, legacy), to use instead of tests/integ/ziti-versions.json; leave it empty to read the file
 
 permissions:
   contents: read
@@ -70,8 +70,10 @@ jobs:
           echo "VCPKG_BINARY_SOURCES=${VCPKG_BINARY_SOURCES}" >> $GITHUB_ENV
 
       # The build does not depend on the ziti version: install every requested CLI side by side, build once,
-      # and run the integration tests against each. The list is in $ZITI_CLIS, one "<tag> <path>" line per CLI;
-      # cmake registers a pytest-integ-<tag> test for each line.
+      # and run the integration tests against each. The versions, and the modes each is tested in, are in
+      # tests/integ/ziti-versions.json unless the ziti_versions input replaces them. The list is in $ZITI_CLIS, one
+      # "<name> <path>" line per entry (the name is the release tag, with -legacy added for the legacy mode); cmake
+      # registers a pytest-integ-<name> test for each line.
       - name: install ziti CLIs
         id: ziti
         shell: bash
@@ -79,7 +81,8 @@ jobs:
           ZITI_VERSIONS: ${{ inputs.ziti_versions }}
         run: |
           tmp="${RUNNER_TEMP//\\//}"
-          bash .github/scripts/install-ziti-clis.sh "$tmp/ziti-clis" "$ZITI_VERSIONS" > "$tmp/ziti-clis.txt"
+          py=$(command -v python3 || command -v python)
+          "$py" tests/integ/install-ziti-clis.py "$tmp/ziti-clis" "${ZITI_VERSIONS:-tests/integ/ziti-versions.json}" > "$tmp/ziti-clis.txt"
           echo "ZITI_CLIS=$tmp/ziti-clis.txt" >> "$GITHUB_ENV"
           echo "versions=$(awk '{print $1}' "$tmp/ziti-clis.txt" | paste -sd, -)" >> "$GITHUB_OUTPUT"
 
@@ -126,9 +129,9 @@ jobs:
         run: |
           ctest -C RelWithDebInfo -L quick --no-tests=error -VV --no-compress-output --timeout 1200
 
-      # one pytest-integ-<tag> per ziti release, each keeping its results in testdata/<tag>. The script runs
+      # one pytest-integ-<name> per ziti release and mode, each keeping its results in testdata/<name>. The script runs
       # them one by one: the log lists them first, then has a collapsible group for each (verbose output),
-      # with its result line next to it. A failing release does not stop the next.
+      # with its result line next to it. A failing one does not stop the next.
       - name: integration tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         working-directory: ./build
