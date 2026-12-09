@@ -264,6 +264,14 @@
       ]
     },
     {
+      "name": "ci-windows-x64-win32crypto",
+      "description": "as ci-windows-x64, with tlsuv's native Windows TLS backend (Schannel, CNG) in place of OpenSSL",
+      "inherits": "ci-windows-x64",
+      "cacheVariables": {
+        "TLSUV_TLSLIB": "win32crypto"
+      }
+    },
+    {
       "name": "ci-windows-arm64",
       "inherits": [
         "ci-build",
