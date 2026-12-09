@@ -72,10 +72,39 @@ namespace {
 
     // stands in for a process without a loaded user profile, where every persisted key
     // operation fails: the thread impersonates its own token with the user SID deny-only,
-    // so the user key store is denied
+    // so the user key store is denied. The case is skipped where the token does not deny it
+    // (the key store's ACL may grant the user's groups too)
     struct key_store_unreachable {
 #if _WIN32
         HANDLE self = nullptr, restricted = nullptr, imp = nullptr;
+
+        // whether the calling thread can still persist a key in the user key store
+        static bool key_store_writable() {
+            NCRYPT_PROV_HANDLE prov = 0;
+            NCRYPT_KEY_HANDLE key = 0;
+            bool writable = false;
+            if (NCryptOpenStorageProvider(&prov, MS_KEY_STORAGE_PROVIDER, 0) != ERROR_SUCCESS) return false;
+            std::wstring name = L"ziti-sdk-test-probe-" + std::to_wstring(GetCurrentProcessId());
+            if (NCryptCreatePersistedKey(prov, &key, BCRYPT_ECDSA_P256_ALGORITHM, name.c_str(), 0,
+                                         NCRYPT_OVERWRITE_KEY_FLAG) == ERROR_SUCCESS) {
+                if (NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG) == ERROR_SUCCESS) {
+                    writable = true;
+                    NCryptDeleteKey(key, NCRYPT_SILENT_FLAG); // frees the key handle
+                } else {
+                    NCryptFreeObject(key);
+                }
+            }
+            NCryptFreeObject(prov);
+            return writable;
+        }
+
+        void release() {
+            RevertToSelf();
+            if (imp) CloseHandle(imp);
+            if (restricted) CloseHandle(restricted);
+            if (self) CloseHandle(self);
+            imp = restricted = self = nullptr;
+        }
 
         key_store_unreachable() {
             REQUIRE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &self));
@@ -92,14 +121,14 @@ namespace {
             REQUIRE(CreateRestrictedToken(self, 0, 1, &deny, 0, nullptr, 0, nullptr, &restricted));
             REQUIRE(DuplicateToken(restricted, SecurityImpersonation, &imp));
             REQUIRE(SetThreadToken(nullptr, imp));
+            if (key_store_writable()) {
+                // a throwing constructor runs no destructor: leave the thread as it was
+                release();
+                SKIP("the restricted token does not deny the user key store");
+            }
         }
 
-        ~key_store_unreachable() {
-            RevertToSelf();
-            if (imp) CloseHandle(imp);
-            if (restricted) CloseHandle(restricted);
-            if (self) CloseHandle(self);
-        }
+        ~key_store_unreachable() { release(); }
 #else
         key_store_unreachable() { FAIL("win32 only"); }
 #endif
