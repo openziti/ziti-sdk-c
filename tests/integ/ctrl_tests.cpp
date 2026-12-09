@@ -181,7 +181,8 @@ TEST_CASE_METHOD(CtrlTest, "cltr-network-jwt", "[controller]") {
     size_t siglen;
     REQUIRE_ZITI_OK(parse_enrollment_jwt(v[0]->token, &header, &jwt, &sig, &siglen));
 
-    CHECK(header.alg == jwt_sig_method_RS256);
+    // the controller signs with the key of its enrollment cert: RS256 for an RSA key, ES256/ES384/ES512 for an EC one
+    CHECK(header.alg != jwt_sig_method_Unknown);
     CHECK(jwt.method == ziti_enrollment_method_network);
 }
 
