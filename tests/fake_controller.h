@@ -28,6 +28,7 @@
 #include <ziti/errors.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -164,6 +165,39 @@ namespace fake_controller {
             return "";
         }
 
+        // the values of the header `name` of the last request whose path ends with `suffix`, in the order they came
+        std::vector<std::string> last_header(const std::string &suffix, const std::string &name) const {
+            std::string head;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                for (size_t i = paths_.size(); i-- > 0;) {
+                    if (has_suffix(paths_[i], suffix)) {
+                        head = heads_[i];
+                        break;
+                    }
+                }
+            }
+
+            std::vector<std::string> values;
+            size_t pos = head.find("\r\n");   // the request line is not a header
+            while (pos != std::string::npos) {
+                size_t start = pos + 2;
+                pos = head.find("\r\n", start);
+                std::string line = head.substr(start, pos == std::string::npos ? std::string::npos : pos - start);
+                size_t colon = line.find(':');
+                if (colon == std::string::npos || colon != name.size()) continue;
+                bool same = true;
+                for (size_t i = 0; i < colon; i++) {
+                    same = same && std::tolower((unsigned char) line[i]) == std::tolower((unsigned char) name[i]);
+                }
+                if (same) {
+                    size_t v = line.find_first_not_of(' ', colon + 1);
+                    values.push_back(v == std::string::npos ? std::string() : line.substr(v));
+                }
+            }
+            return values;
+        }
+
         uint16_t port{};
 
     private:
@@ -244,6 +278,7 @@ namespace fake_controller {
                 std::lock_guard<std::mutex> lock(mu_);
                 paths_.push_back(path);
                 bodies_.push_back(received.substr(header_end + 4, content_length));
+                heads_.push_back(received.substr(0, header_end));
             }
 
             std::string resp = handler_(method, path);
@@ -261,6 +296,7 @@ namespace fake_controller {
         mutable std::mutex mu_;
         std::vector<std::string> paths_;
         std::vector<std::string> bodies_;   // parallel to paths_
+        std::vector<std::string> heads_;    // the request line and the headers of each, parallel to paths_
     };
 
     // A legacy (non-OIDC) controller with the service "svc", which the identity can dial, and a request
@@ -338,6 +374,29 @@ namespace fake_controller {
     inline uv_loop_t *test_loop() {
         static uv_loop_t *loop = uv_loop_new();
         return loop;
+    }
+
+    // runs the loop until `done` is true (asked every 10 ms) or `timeout_ms` have passed
+    inline void run_loop_until(uv_loop_t *loop, const std::function<bool()> &done, unsigned timeout_ms = 5000) {
+        struct state {
+            const std::function<bool()> *done;
+            uint64_t deadline;
+        };
+        uv_update_time(loop);
+        state s{&done, uv_now(loop) + timeout_ms};
+
+        uv_timer_t t;
+        uv_timer_init(loop, &t);
+        t.data = &s;
+        uv_timer_start(&t, [](uv_timer_t *t) {
+            auto s = (state *) t->data;
+            if ((*s->done)() || uv_now(t->loop) >= s->deadline) {
+                uv_stop(t->loop);
+            }
+        }, 10, 10);
+        uv_run(loop, UV_RUN_DEFAULT);
+        uv_close((uv_handle_t *) &t, nullptr);
+        uv_run(loop, UV_RUN_NOWAIT);
     }
 
     struct context_run {

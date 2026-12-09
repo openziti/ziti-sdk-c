@@ -197,6 +197,22 @@ tlsuv_http_req_t* ziti_json_request(
     void (*cb)(tlsuv_http_resp_t *resp, const char *err, json_object *content, void *ctx),
     void *ctx);
 
+// ziti_json_request for a POST of a model object: `obj`, which `meta` describes, is the JSON body of the request, and
+// the request has the Content-Type for it. The body belongs to the request. As with ziti_json_request, the request is
+// started on the next turn of the loop, and the caller can add headers to the request that is returned.
+tlsuv_http_req_t* ziti_json_post(
+    tlsuv_http_t *clt, const char *path, const void *obj, const type_meta *meta,
+    void (*cb)(tlsuv_http_resp_t *resp, const char *err, json_object *content, void *ctx),
+    void *ctx);
+
+// ziti_json_post for an `obj` that is a `T *` (or a `const T *`), T being a model declared with DECLARE_MODEL.
+// The type name cannot come from `obj`: the meta of T is found by its name. What the macro does is check `obj` against T,
+// by comparing a null pointer of the type of `obj` with one of `const T *`, which is not evaluated: a pointer to another
+// type is an error in C++ and a warning in C (-Wcompare-distinct-pointer-types).
+#define ziti_json_post_model(clt, path, T, obj, cb, ctx) \
+    ((void) sizeof((z_typeof(obj)) 0 == (const T *) 0),  \
+     ziti_json_post(clt, path, obj, get_##T##_meta(), cb, ctx))
+
 // Returns true if an HTTP error response represents a transient/temporary
 // condition that may succeed on retry (network errors, 5xx, 429, or
 // zitadel-style "server_error" returned with a 400 body).

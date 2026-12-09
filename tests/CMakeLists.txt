@@ -27,6 +27,7 @@ add_executable(all_tests
         ctrl_endpoint_tests.cpp
         ctrl_auth_tests.cpp
         ctrl_response_tests.cpp
+        json_request_tests.cpp
         legacy_auth_tests.cpp
         reauth_tests.cpp
         oidc_transport_tests.cpp

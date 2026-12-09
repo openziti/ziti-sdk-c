@@ -813,6 +813,26 @@ tlsuv_http_req_t* ziti_json_request(
     return req;
 }
 
+static void free_json_body(tlsuv_http_req_t *UNUSED(req), char *body, ssize_t UNUSED(len)) {
+    free(body);
+}
+
+tlsuv_http_req_t* ziti_json_post(
+    tlsuv_http_t *clt, const char *path, const void *obj, const type_meta *meta,
+    void (*cb)(tlsuv_http_resp_t *resp, const char *err, json_object *content, void *ctx),
+    void *ctx) {
+
+    tlsuv_http_req_t *req = ziti_json_request(clt, "POST", path, cb, ctx);
+    tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
+
+    size_t len = 0;
+    char *body = model_to_json(obj, meta, 0, &len);
+    if (body != NULL) {
+        tlsuv_http_req_data(req, body, len, free_json_body);
+    }
+    return req;
+}
+
 bool ziti_http_error_is_temporary(tlsuv_http_resp_t *resp, json_object *body) {
     // transport errors are temporary
     if (resp->code < 0) {
