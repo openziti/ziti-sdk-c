@@ -78,6 +78,7 @@ add_executable(IntegrationTests
         enroll_tests.cpp
         enroll_token_tests.cpp
         enroll_mode_tests.cpp
+        cert_extension_tests.cpp
         connect_tests.cpp
         bind_tests.cpp
         zitilib_tests.cpp
