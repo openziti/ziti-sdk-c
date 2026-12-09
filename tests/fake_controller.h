@@ -82,6 +82,14 @@ namespace fake_controller {
         return http_response(status_line, {{"Content-Type", "application/json"}}, body);
     }
 
+    // the headers of a response that promises more body (`promised` bytes) than the part of it that follows: what the
+    // client gets when the response is cut off, or, with FakeHttpServer::hold_after_response, when it stalls
+    inline std::string unfinished_json_response(const std::string &status_line, size_t promised,
+                                                const std::string &body_so_far) {
+        return "HTTP/1.1 " + status_line + "\r\nContent-Type: application/json\r\n" +
+               "Content-Length: " + std::to_string(promised) + "\r\nConnection: close\r\n\r\n" + body_so_far;
+    }
+
     // the error body of the controller API: "400 Bad Request", "MFA_INVALID_TOKEN"
     inline std::string api_error(const std::string &status_line, const std::string &code) {
         return json_response(status_line, R"({"error":{"code":")" + code +
@@ -129,6 +137,13 @@ namespace fake_controller {
 #if _WIN32
             WSACleanup();
 #endif
+        }
+
+        // After it has sent a response the server keeps the connection open until `release` is set or the server stops
+        // (or a minute has passed), instead of ending it at once: with a response that has not got all of its body, a
+        // request that is stalled.
+        void hold_after_response(std::atomic<bool> &release) {
+            hold_ = &release;
         }
 
         void listen() {
@@ -283,12 +298,21 @@ namespace fake_controller {
 
             std::string resp = handler_(method, path);
             send(client, resp.data(), resp.size(), 0);
+            // a connection that is to stay open after the response (to be cut by the client): the bound is far above
+            // what a case waits, so that a run that is stalled for a while does not have the server hang up first, and
+            // the server stopping ends it, so that a case that fails does not wait for it
+            if (auto *release = hold_.load()) {
+                for (int i = 0; i < 6000 && !release->load() && !stop_; i++) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
             // the client has to see the response before the FIN
             shutdown(client, SHUT_WR_ONLY);
             close_socket(client);
         }
 
         Handler handler_;
+        std::atomic<std::atomic<bool> *> hold_{nullptr};
         int listen_fd_{};
         std::atomic<bool> stop_{false};
         std::thread accept_thread_;

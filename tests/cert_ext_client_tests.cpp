@@ -349,6 +349,73 @@ TEST_CASE("cert-ext-client-refuses-an-answer-that-is-not-what-it-asked-for", "[c
     CHECK(ver.http_code == 502);
 }
 
+// a response that stops after its headers is no answer, whatever the status in them is: a verification is not taken on
+// it (the new cert would be installed), and an extension is not told to be an answer that is not valid
+TEST_CASE("cert-ext-client-does-not-take-a-response-that-is-cut-off", "[controller][cert_ext_client]") {
+    const bool verify = GENERATE(false, true);
+    INFO("verification: " << verify);
+    FakeHttpServer server([](const std::string &, const std::string &path) {
+        if (ends_with(path, EXTEND_PATH)) return unfinished_json_response("200 OK", 200, R"({"data":{"clientCert":"new)");
+        if (ends_with(path, VERIFY_PATH)) return unfinished_json_response("200 OK", 100, R"({"data")");
+        return good_answer(path);
+    });
+    fixture f(server.url());
+    f.open();
+
+    result res;
+    if (verify) {
+        cert_ext_client_verify(f.id, "new-cert", on_verify, &res);
+    } else {
+        cert_ext_client_extend(f.id, "the-csr", on_extend, &res);
+    }
+    run_loop_until(f.loop, [&] { return res.called(); });
+
+    REQUIRE(res.called());
+    CHECK(res.calls == 1);
+    CHECK(res.failed);
+    CHECK_FALSE(res.got_data);
+    CHECK(res.err == ZITI_CONTROLLER_UNAVAILABLE);
+    CHECK(res.code == "CONTROLLER_UNAVAILABLE");
+}
+
+// the client is closed when the response has its headers and no more: the request is failed as one that is closed under
+// it before them (ZITI_DISABLED), and a verification is not taken
+TEST_CASE("cert-ext-client-closed-after-the-headers-of-a-response-fails-the-request", "[controller][cert_ext_client]") {
+    const bool verify = GENERATE(false, true);
+    INFO("verification: " << verify);
+    std::atomic<bool> release{false};
+    FakeHttpServer server([](const std::string &, const std::string &path) {
+        if (ends_with(path, EXTEND_PATH)) return unfinished_json_response("200 OK", 200, R"({"data":{"clientCert":"new)");
+        if (ends_with(path, VERIFY_PATH)) return unfinished_json_response("200 OK", 100, R"({"data")");
+        return good_answer(path);
+    });
+    server.hold_after_response(release);   // the rest of the body does not come
+    fixture f(server.url());
+    f.open();
+
+    result res;
+    const std::string path = verify ? VERIFY_PATH : EXTEND_PATH;
+    if (verify) {
+        cert_ext_client_verify(f.id, "new-cert", on_verify, &res);
+    } else {
+        cert_ext_client_extend(f.id, "the-csr", on_extend, &res);
+    }
+    run_loop_until(f.loop, [&] { return server.count(path) == 1; });
+    REQUIRE(server.count(path) == 1);
+    run_loop_until(f.loop, [] { return false; }, 300);   // the headers get to the client
+    CHECK_FALSE(res.called());
+
+    f.close();
+    run_loop_until(f.loop, [&] { return res.called(); });
+    release = true;
+
+    REQUIRE(res.called());
+    CHECK(res.calls == 1);
+    CHECK(res.failed);
+    CHECK_FALSE(res.got_data);
+    CHECK(res.err == ZITI_DISABLED);
+}
+
 // a failure that comes without the error of the API: the status says what went wrong, or the error that has no code
 TEST_CASE("cert-ext-client-says-what-it-can-of-a-failure-without-an-api-error", "[controller][cert_ext_client]") {
     FakeHttpServer server([](const std::string &, const std::string &path) {

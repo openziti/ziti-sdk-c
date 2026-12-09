@@ -135,3 +135,65 @@ TEST_CASE("json-post-returns-the-request-for-more-headers", "[util][json_post]")
     CHECK(server.last_header("/posted", "Content-Type") == std::vector<std::string>{"application/json"});
     CHECK(a.ok);
 }
+
+// Whatever stops a response after its headers (a reset, a request that is cancelled or times out) is a failure of the
+// transport, as it is before the headers: the code that the callback gets is the error, not the status of the headers.
+TEST_CASE("json-request-gives-a-transport-failure-for-a-body-that-is-cut-off", "[util][json_request]") {
+    FakeHttpServer server([](const std::string &, const std::string &) {
+        return unfinished_json_response("200 OK", 100, R"({"data":)");
+    });
+    http_client c(server.url());
+
+    answer a;
+    ziti_json_request(&c.http, "GET", "/cut", on_answer, &a);
+    run_loop_until(c.loop, [&] { return a.called; });
+
+    REQUIRE(a.called);
+    CHECK(a.code < 0);
+    CHECK_FALSE(a.err.empty());
+    CHECK_FALSE(a.ok);
+}
+
+TEST_CASE("json-request-gives-a-cancel-after-the-headers-as-a-transport-failure", "[util][json_request]") {
+    answer a;
+    std::atomic<bool> release{false};
+    FakeHttpServer server([](const std::string &, const std::string &) {
+        return unfinished_json_response("200 OK", 100, R"({"data":)");
+    });
+    server.hold_after_response(release);   // the rest of the body does not come
+    {
+        http_client c(server.url());
+        ziti_json_request(&c.http, "GET", "/stalled", on_answer, &a);
+        run_loop_until(c.loop, [&] { return server.count("/stalled") == 1; });
+        REQUIRE(server.count("/stalled") == 1);
+        run_loop_until(c.loop, [] { return false; }, 300);   // the headers get to the client
+        CHECK_FALSE(a.called);
+    }   // the client is closed: its request is cancelled
+    release = true;
+
+    REQUIRE(a.called);
+    CHECK(a.code == UV_ECANCELED);
+    CHECK_FALSE(a.err.empty());
+}
+
+// what is not a failure keeps the status it has: an answer that is complete and has no JSON in it is not an error of
+// the transport (the verification of the identity cert is such an answer)
+TEST_CASE("json-request-keeps-the-status-of-a-complete-answer-that-is-not-json", "[util][json_request]") {
+    FakeHttpServer server([](const std::string &, const std::string &path) {
+        if (path == "/text") return http_response("200 OK", {{"Content-Type", "text/plain"}}, "ok");
+        return json_response("200 OK", "");   // JSON, and nothing in it
+    });
+    http_client c(server.url());
+
+    answer text, empty;
+    ziti_json_request(&c.http, "GET", "/text", on_answer, &text);
+    ziti_json_request(&c.http, "GET", "/empty", on_answer, &empty);
+    run_loop_until(c.loop, [&] { return text.called && empty.called; });
+
+    REQUIRE(text.called);
+    CHECK(text.code == 200);
+    CHECK_FALSE(text.ok);
+    REQUIRE(empty.called);
+    CHECK(empty.code == 200);
+    CHECK_FALSE(empty.ok);
+}

@@ -756,6 +756,12 @@ static void json_body_cb(tlsuv_http_req_t *r, char *body, ssize_t len) {
         r->data = NULL;
         r->resp.body_cb = NULL;
         const char *err = (len == 0) ? NULL : uv_strerror((int)len);
+        // The response keeps the status of its headers, and the error is `len`. A body that fails is a failure of the
+        // transport as a request that fails before the headers is, which has its code < 0: so does this, for the
+        // callback not to take a status of 200 for a response that did not come.
+        if (len < 0) {
+            r->resp.code = (int) len;
+        }
         jctx->cb(&r->resp, err, NULL, jctx->ctx);
         json_req_free(jctx);
     }
