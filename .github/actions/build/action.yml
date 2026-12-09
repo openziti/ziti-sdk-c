@@ -53,8 +53,6 @@ runs:
         echo "CI_CACHE=${CI_CACHE}" >> $GITHUB_ENV
         echo "VCPKG_BINARY_SOURCES=${VCPKG_BINARY_SOURCES}" >> $GITHUB_ENV
 
-    - uses: openziti/ziti/setup-cli@main
-
     - uses: lukka/get-cmake@latest
 
     - uses: lukka/run-vcpkg@v11
