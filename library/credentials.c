@@ -166,6 +166,21 @@ int zt_credential_from_x509(tlsuv_private_key_t key, tlsuv_certificate_t cert, z
     return 0;
 }
 
+const char *zt_credentials_token(const ziti_credential_t *chain) {
+    for (const ziti_credential_t *cred = chain; cred != NULL; cred = cred->next) {
+        const char *token = NULL;
+        if (cred->type == ZITI_CRED_TYPE_JWT) {
+            token = cstr_str(&cred->jwt.encoded);
+        } else if (cred->type == ZITI_CRED_LEGACY_SESSION) {
+            token = cstr_str(&cred->session.token);
+        }
+        if (token != NULL && token[0] != '\0') {
+            return token;
+        }
+    }
+    return NULL;
+}
+
 void zt_credential_drop(ziti_credential_t *cred) {
     if (cred == NULL) {
         return;
