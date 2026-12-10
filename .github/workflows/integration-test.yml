@@ -152,30 +152,25 @@ jobs:
           done < "$ZITI_CLIS"
           find . -name '*.bak' -delete
 
-      # One report per kind of test: each is its own section of the job summary and its own check run.
-      - name: quick tests report
+      # One report for all tests: one row of the job summary and one check run for the quick tests and for each ziti
+      # release and mode (the directory under testdata/), named by module_reports.
+      - name: test report
         if: ${{ !cancelled() }}
         uses: mikepenz/action-junit-report@v6
         with:
-          check_name: quick tests (${{ matrix.spec.target }})
-          job_summary_text: 'Quick test results'
+          check_name: tests (${{ matrix.spec.target }})
+          job_summary_text: 'Test results'
           detailed_summary: 'true'
           include_skipped: 'true'
           check_retries: 'true'
           group_suite: 'true'
-          report_paths: ${{ github.workspace }}/build/tests/TEST-quick_tests.xml
-
-      - name: integration tests report
-        if: ${{ !cancelled() }}
-        uses: mikepenz/action-junit-report@v6
-        with:
-          check_name: integration tests (${{ matrix.spec.target }})
-          job_summary_text: 'Integration test results for ziti ${{ steps.ziti.outputs.versions }}'
-          detailed_summary: 'true'
-          include_skipped: 'true'
-          check_retries: 'true'
-          group_suite: 'true'
-          report_paths: ${{ github.workspace }}/build/tests/integ/testdata/**/TEST-*.xml
+          # no "No test annotations available" row for a module with nothing to list: a green run has no detail table
+          verbose_summary: 'false'
+          report_paths: |
+            ${{ github.workspace }}/build/tests/TEST-quick_tests.xml
+            ${{ github.workspace }}/build/tests/integ/testdata/**/TEST-*.xml
+          # module: "quick" for build/tests/TEST-quick_tests.xml, the release directory for build/tests/integ/testdata/<name>/...
+          module_reports: '^build/tests/(?:integ/testdata/)?(?:TEST-)?([^/]+?)(?:_tests\.xml|/)'
 
       - name: integration tests bundle
         if: ${{ !cancelled() }}
