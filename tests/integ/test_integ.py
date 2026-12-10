@@ -154,7 +154,8 @@ def cert_authenticator(identity_name):
 def cert_extension_requested(client_identity):
     """The controller asks the client identity to extend its cert: its cert authenticator is flagged for extension."""
     authenticator = cert_authenticator(client_identity['name'])
-    ziti_edge("update", "authenticator", "cert", authenticator['id'], "--request-extend")
+    # the id can start with a dash: after `--` it is not read as a flag
+    ziti_edge("update", "authenticator", "cert", "--request-extend", "--", authenticator['id'])
     assert cert_authenticator(client_identity['name'])['isExtendRequested']
     return authenticator['id']
 
