@@ -223,7 +223,7 @@ TEST_CASE("oidc-refresh-recovers-after-silent-connection-death", "[oidc]") {
         auto *r = (RefreshResult *) c->data;
         r->called = true;
         r->status = status;
-        if (status == OIDC_TOKEN_OK && data) r->token = (const char *) data;
+        if (status == OIDC_TOKEN_OK && data) r->token = zt_credentials_token((const ziti_credential_t *) data);
     };
 
     // Skip discovery/login entirely: hand-populate exactly what
