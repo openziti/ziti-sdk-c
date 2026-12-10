@@ -134,6 +134,12 @@ static void ext_call_done(tlsuv_http_resp_t *resp, const char *err, json_object 
         invalid_response(clt, r, resp, "unexpected response JSON");
         return;
     }
+    // the cert is what the extension is for, and its caller takes it to be there
+    if (data->client_cert_pem == NULL) {
+        free_ziti_extend_cert_authenticator_resp_ptr(data);
+        invalid_response(clt, r, resp, "no certificate in the response");
+        return;
+    }
     deliver(r, data, NULL);
 }
 

@@ -349,6 +349,26 @@ TEST_CASE("cert-ext-client-refuses-an-answer-that-is-not-what-it-asked-for", "[c
     CHECK(ver.http_code == 502);
 }
 
+// the cert is what the extension is for: an answer that has data but no cert would be a cert of nothing for the caller
+TEST_CASE("cert-ext-client-refuses-an-extension-without-a-cert", "[controller][cert_ext_client]") {
+    const std::string data = GENERATE(std::string(R"({"data":{}})"), std::string(R"({"data":{"ca":"the-cas"}})"));
+    FakeHttpServer server([&](const std::string &, const std::string &path) {
+        if (ends_with(path, EXTEND_PATH)) return json_response("200 OK", data);
+        return good_answer(path);
+    });
+    fixture f(server.url());
+    f.open();
+
+    result ext;
+    cert_ext_client_extend(f.id, "the-csr", on_extend, &ext);
+    run_loop_until(f.loop, [&] { return ext.called(); });
+    CHECK(ext.calls == 1);
+    CHECK(ext.failed);
+    CHECK_FALSE(ext.got_data);
+    CHECK(ext.err == ZITI_INVALID_STATE);
+    CHECK(ext.code == "INVALID_CONTROLLER_RESPONSE");
+}
+
 // a response that stops after its headers is no answer, whatever the status in them is: a verification is not taken on
 // it (the new cert would be installed), and an extension is not told to be an answer that is not valid
 TEST_CASE("cert-ext-client-does-not-take-a-response-that-is-cut-off", "[controller][cert_ext_client]") {
