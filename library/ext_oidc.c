@@ -693,29 +693,99 @@ static void ext_done(uv_work_t *wr, int status) {
     free(elr);
 }
 
-static void ext_start_auth(auth_req *req, const char *ep, int qc, tlsuv_http_pair q[]) {
-    uv_loop_t *loop = req->clt->timer->loop;
-    struct sockaddr_in6 addr = {
-            .sin6_family = AF_INET6,
-            .sin6_addr = IN6ADDR_LOOPBACK_INIT,
-            .sin6_port = htons(auth_cb_port),
-    };
-    int sock = socket(AF_INET6, SOCK_STREAM, 0);
-    int off = 0;
+static bool is_loopback(const struct sockaddr *sa) {
+    if (sa->sa_family == AF_INET) {
+        return (ntohl(((const struct sockaddr_in *) sa)->sin_addr.s_addr) >> 24) == 127;
+    }
+    if (sa->sa_family == AF_INET6) {
+        return IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *) sa)->sin6_addr);
+    }
+    return false;
+}
+
+// listens on `sa`, a loopback address with the callback port
+static uv_os_sock_t ext_listen(const struct sockaddr *sa, size_t len, int *err) {
+    uv_os_sock_t sock = socket(sa->sa_family, SOCK_STREAM, 0);
+    if (sock == INVALID_SOCK) {
+        *err = sock_error;
+        return INVALID_SOCK;
+    }
+
     int on = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (void *) &on, sizeof(on));
 #if defined(SO_REUSEPORT)
     setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
 #endif
-#if defined(IPV6_V6ONLY)
-    setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (void *) &off, sizeof(off));
-#endif
-    if (bind(sock, (const struct sockaddr *) &addr, sizeof(addr)) || listen(sock, 1)) {
-        failed_auth_req(req, strerror(errno));
+    if (bind(sock, sa, (int) len) || listen(sock, 1)) {
+        *err = sock_error;
         close_socket(sock);
-        return;
+        return INVALID_SOCK;
     }
     set_blocking(sock);
+
+    char name[INET6_ADDRSTRLEN];
+    if (uv_ip_name(sa, name, sizeof(name)) == 0) {
+        ZITI_LOG(DEBUG, "login callback listening on %s port %d", name, auth_cb_port);
+    }
+    return sock;
+}
+
+// The callback url names `localhost`, and a browser takes whichever address of it works: the listener can be on any
+// of them, so it is on the first one this host can listen on (an address family it lacks is skipped).
+// Only a loopback address counts, whatever the resolver says: the callback must not be reachable from the network.
+static uv_os_sock_t ext_listen_localhost(uv_loop_t *loop, int *err) {
+    uv_os_sock_t sock = INVALID_SOCK;
+    bool tried = false;
+
+    char port[8];
+    snprintf(port, sizeof(port), "%d", auth_cb_port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    uv_getaddrinfo_t gai;
+    int rc = uv_getaddrinfo(loop, &gai, NULL, "localhost", port, &hints);
+    if (rc == 0) {
+        for (struct addrinfo *ai = gai.addrinfo; ai != NULL && sock == INVALID_SOCK; ai = ai->ai_next) {
+            if (is_loopback(ai->ai_addr)) {
+                tried = true;
+                sock = ext_listen(ai->ai_addr, ai->ai_addrlen, err);
+            }
+        }
+        uv_freeaddrinfo(gai.addrinfo);
+    } else {
+        ZITI_LOG(WARN, "failed to resolve localhost: %s", uv_strerror(rc));
+    }
+
+    if (!tried) {
+        // `localhost` is loopback by definition (RFC 6761), even where the host does not say so
+        struct sockaddr_in6 v6 = {
+                .sin6_family = AF_INET6,
+                .sin6_addr = IN6ADDR_LOOPBACK_INIT,
+                .sin6_port = htons(auth_cb_port),
+        };
+        sock = ext_listen((const struct sockaddr *) &v6, sizeof(v6), err);
+        if (sock == INVALID_SOCK) {
+            struct sockaddr_in v4 = {
+                    .sin_family = AF_INET,
+                    .sin_port = htons(auth_cb_port),
+            };
+            v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            sock = ext_listen((const struct sockaddr *) &v4, sizeof(v4), err);
+        }
+    }
+    return sock;
+}
+
+static void ext_start_auth(auth_req *req, const char *ep, int qc, tlsuv_http_pair q[]) {
+    uv_loop_t *loop = req->clt->timer->loop;
+    int err = 0;
+    uv_os_sock_t sock = ext_listen_localhost(loop, &err);
+    if (sock == INVALID_SOCK) {
+        failed_auth_req(req, strerror(err));
+        return;
+    }
 
     struct ext_link_req *elr = calloc(1, sizeof(*elr));
     elr->sock = sock;
