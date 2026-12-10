@@ -2905,8 +2905,11 @@ static void cert_verify_cb(void *r, const ziti_error *err, void *ctx) {
 
     ZTX_LOG(INFO, "successfully verified extended cert. good until %04d-%02d-%02d %02d:%02d",
             1900 + exp.tm_year, exp.tm_mon + 1, exp.tm_mday, exp.tm_hour, exp.tm_min);
+    // the contexts have the new cert (ztx_set_identity_cert), nothing holds the one it replaces
+    tlsuv_certificate_t old_cert = ztx->id_creds.cert;
     ztx->id_creds.cert = req->new_cert;
     req->new_cert = NULL;
+    if (old_cert) old_cert->free(old_cert);
 
     FREE(ztx->config.id.ca);
     FREE(ztx->config.id.cert);
