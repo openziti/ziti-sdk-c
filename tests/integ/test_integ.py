@@ -15,11 +15,14 @@
 #  limitations under the License.
 #
 
+import json
 import logging
 import os
 import subprocess
 import threading
 import pytest
+
+from conftest import ziti_edge
 
 logger = logging.getLogger(__name__)
 test_exe = os.environ.get("TEST_EXE")
@@ -135,3 +138,33 @@ def test_bind(server_identity, test_service, tmp_path):
     env['test_client']=server_identity['path']
     env['test_service']=test_service['name']
     run_catch_test(env, tmp_path, tag="bind")
+
+
+def cert_authenticator(identity_name):
+    """The cert authenticator of the identity, as the controller has it now."""
+    identities = json.loads(ziti_edge("list", "identities", f'name = "{identity_name}"', "-j").stdout)["data"]
+    assert len(identities) == 1, f"identities named {identity_name}: {identities}"
+    query = f'identity = "{identities[0]["id"]}" and method = "cert"'
+    authenticators = json.loads(ziti_edge("list", "authenticators", query, "-j").stdout)["data"]
+    assert len(authenticators) == 1, f"cert authenticators of {identity_name}: {authenticators}"
+    return authenticators[0]
+
+
+@pytest.fixture
+def cert_extension_requested(client_identity):
+    """The controller asks the client identity to extend its cert: its cert authenticator is flagged for extension."""
+    authenticator = cert_authenticator(client_identity['name'])
+    # the id can start with a dash: after `--` it is not read as a flag
+    ziti_edge("update", "authenticator", "cert", "--request-extend", "--", authenticator['id'])
+    assert cert_authenticator(client_identity['name'])['isExtendRequested']
+    return authenticator['id']
+
+
+def test_cert_extension(client_identity, test_service, cert_extension_requested, tmp_path):
+    env = dict()
+    env['test_client']=client_identity['path']
+    env['test_service']=test_service['name']
+    run_catch_test(env, tmp_path, tag="cert-extension")
+
+    # the controller took the new cert: it is not asking for the extension any more (the flag is gone from its answer)
+    assert not cert_authenticator(client_identity['name']).get('isExtendRequested')

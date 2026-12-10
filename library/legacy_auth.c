@@ -329,13 +329,14 @@ static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_obj
                 auth->cb(auth->ctx, ZitiAuthStatePartiallyAuthenticated, ziti_mfa);
             } else {
                 const ziti_auth_query_mfa *old_mfa = old_session ? get_mfa(old_session) : NULL;
-                // if new session or current session had pending MFA notify as fully authenticated
                 if (old_session == NULL || strcmp(old_session->id, session->id) != 0 || old_mfa) {
                     AUTH_LOG(DEBUG, "logged in successfully => api_session[%s]", auth->session->id);
-                    auth->cb(auth->ctx, ZitiAuthStateFullyAuthenticated, auth->session->token);
                 } else {
                     AUTH_LOG(DEBUG, "refreshed api session[%s]", session->id);
                 }
+                // every refresh is reported, as the OIDC auth method does with its tokens: the context looks at the
+                // api session of the controller each time (it is how the controller asks to extend the identity cert)
+                auth->cb(auth->ctx, ZitiAuthStateFullyAuthenticated, auth->session->token);
             }
             free_ziti_api_session_ptr(old_session);
             delay = refresh_delay(auth, auth->session);

@@ -28,6 +28,7 @@
 #include <ziti/errors.h>
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -81,6 +82,14 @@ namespace fake_controller {
         return http_response(status_line, {{"Content-Type", "application/json"}}, body);
     }
 
+    // the headers of a response that promises more body (`promised` bytes) than the part of it that follows: what the
+    // client gets when the response is cut off, or, with FakeHttpServer::hold_after_response, when it stalls
+    inline std::string unfinished_json_response(const std::string &status_line, size_t promised,
+                                                const std::string &body_so_far) {
+        return "HTTP/1.1 " + status_line + "\r\nContent-Type: application/json\r\n" +
+               "Content-Length: " + std::to_string(promised) + "\r\nConnection: close\r\n\r\n" + body_so_far;
+    }
+
     // the error body of the controller API: "400 Bad Request", "MFA_INVALID_TOKEN"
     inline std::string api_error(const std::string &status_line, const std::string &code) {
         return json_response(status_line, R"({"error":{"code":")" + code +
@@ -130,6 +139,13 @@ namespace fake_controller {
 #endif
         }
 
+        // After it has sent a response the server keeps the connection open until `release` is set or the server stops
+        // (or a minute has passed), instead of ending it at once: with a response that has not got all of its body, a
+        // request that is stalled.
+        void hold_after_response(std::atomic<bool> &release) {
+            hold_ = &release;
+        }
+
         void listen() {
             if (accept_thread_.joinable()) return;
             if (listen_fd_ == INVALID_SOCK) {
@@ -162,6 +178,39 @@ namespace fake_controller {
                 }
             }
             return "";
+        }
+
+        // the values of the header `name` of the last request whose path ends with `suffix`, in the order they came
+        std::vector<std::string> last_header(const std::string &suffix, const std::string &name) const {
+            std::string head;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                for (size_t i = paths_.size(); i-- > 0;) {
+                    if (has_suffix(paths_[i], suffix)) {
+                        head = heads_[i];
+                        break;
+                    }
+                }
+            }
+
+            std::vector<std::string> values;
+            size_t pos = head.find("\r\n");   // the request line is not a header
+            while (pos != std::string::npos) {
+                size_t start = pos + 2;
+                pos = head.find("\r\n", start);
+                std::string line = head.substr(start, pos == std::string::npos ? std::string::npos : pos - start);
+                size_t colon = line.find(':');
+                if (colon == std::string::npos || colon != name.size()) continue;
+                bool same = true;
+                for (size_t i = 0; i < colon; i++) {
+                    same = same && std::tolower((unsigned char) line[i]) == std::tolower((unsigned char) name[i]);
+                }
+                if (same) {
+                    size_t v = line.find_first_not_of(' ', colon + 1);
+                    values.push_back(v == std::string::npos ? std::string() : line.substr(v));
+                }
+            }
+            return values;
         }
 
         uint16_t port{};
@@ -244,16 +293,26 @@ namespace fake_controller {
                 std::lock_guard<std::mutex> lock(mu_);
                 paths_.push_back(path);
                 bodies_.push_back(received.substr(header_end + 4, content_length));
+                heads_.push_back(received.substr(0, header_end));
             }
 
             std::string resp = handler_(method, path);
             send(client, resp.data(), resp.size(), 0);
+            // a connection that is to stay open after the response (to be cut by the client): the bound is far above
+            // what a case waits, so that a run that is stalled for a while does not have the server hang up first, and
+            // the server stopping ends it, so that a case that fails does not wait for it
+            if (auto *release = hold_.load()) {
+                for (int i = 0; i < 6000 && !release->load() && !stop_; i++) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
             // the client has to see the response before the FIN
             shutdown(client, SHUT_WR_ONLY);
             close_socket(client);
         }
 
         Handler handler_;
+        std::atomic<std::atomic<bool> *> hold_{nullptr};
         int listen_fd_{};
         std::atomic<bool> stop_{false};
         std::thread accept_thread_;
@@ -261,6 +320,7 @@ namespace fake_controller {
         mutable std::mutex mu_;
         std::vector<std::string> paths_;
         std::vector<std::string> bodies_;   // parallel to paths_
+        std::vector<std::string> heads_;    // the request line and the headers of each, parallel to paths_
     };
 
     // A legacy (non-OIDC) controller with the service "svc", which the identity can dial, and a request
@@ -338,6 +398,29 @@ namespace fake_controller {
     inline uv_loop_t *test_loop() {
         static uv_loop_t *loop = uv_loop_new();
         return loop;
+    }
+
+    // runs the loop until `done` is true (asked every 10 ms) or `timeout_ms` have passed
+    inline void run_loop_until(uv_loop_t *loop, const std::function<bool()> &done, unsigned timeout_ms = 5000) {
+        struct state {
+            const std::function<bool()> *done;
+            uint64_t deadline;
+        };
+        uv_update_time(loop);
+        state s{&done, uv_now(loop) + timeout_ms};
+
+        uv_timer_t t;
+        uv_timer_init(loop, &t);
+        t.data = &s;
+        uv_timer_start(&t, [](uv_timer_t *t) {
+            auto s = (state *) t->data;
+            if ((*s->done)() || uv_now(t->loop) >= s->deadline) {
+                uv_stop(t->loop);
+            }
+        }, 10, 10);
+        uv_run(loop, UV_RUN_DEFAULT);
+        uv_close((uv_handle_t *) &t, nullptr);
+        uv_run(loop, UV_RUN_NOWAIT);
     }
 
     struct context_run {

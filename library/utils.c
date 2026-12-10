@@ -756,6 +756,12 @@ static void json_body_cb(tlsuv_http_req_t *r, char *body, ssize_t len) {
         r->data = NULL;
         r->resp.body_cb = NULL;
         const char *err = (len == 0) ? NULL : uv_strerror((int)len);
+        // The response keeps the status of its headers, and the error is `len`. A body that fails is a failure of the
+        // transport as a request that fails before the headers is, which has its code < 0: so does this, for the
+        // callback not to take a status of 200 for a response that did not come.
+        if (len < 0) {
+            r->resp.code = (int) len;
+        }
         jctx->cb(&r->resp, err, NULL, jctx->ctx);
         json_req_free(jctx);
     }
@@ -810,6 +816,29 @@ tlsuv_http_req_t* ziti_json_request(
 
     tlsuv_http_req_t *req = tlsuv_http_req(clt, method, path, json_req_cb, jctx);
     tlsuv_http_req_header(req, HTTP_ACCEPT, APPLICATION_JSON);
+    return req;
+}
+
+static void free_json_body(tlsuv_http_req_t *UNUSED(req), char *body, ssize_t UNUSED(len)) {
+    free(body);
+}
+
+tlsuv_http_req_t* ziti_json_post(
+    tlsuv_http_t *clt, const char *path, const void *obj, const type_meta *meta,
+    void (*cb)(tlsuv_http_resp_t *resp, const char *err, json_object *content, void *ctx),
+    void *ctx) {
+
+    // the body first: without one there is no request to start, and nothing to take back
+    size_t len = 0;
+    char *body = model_to_json(obj, meta, 0, &len);
+    if (body == NULL) {
+        ZITI_LOG(ERROR, "failed to write the body of POST[%s]", path);
+        return NULL;
+    }
+
+    tlsuv_http_req_t *req = ziti_json_request(clt, "POST", path, cb, ctx);
+    tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
+    tlsuv_http_req_data(req, body, len, free_json_body);
     return req;
 }
 
