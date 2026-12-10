@@ -828,14 +828,17 @@ tlsuv_http_req_t* ziti_json_post(
     void (*cb)(tlsuv_http_resp_t *resp, const char *err, json_object *content, void *ctx),
     void *ctx) {
 
-    tlsuv_http_req_t *req = ziti_json_request(clt, "POST", path, cb, ctx);
-    tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
-
+    // the body first: without one there is no request to start, and nothing to take back
     size_t len = 0;
     char *body = model_to_json(obj, meta, 0, &len);
-    if (body != NULL) {
-        tlsuv_http_req_data(req, body, len, free_json_body);
+    if (body == NULL) {
+        ZITI_LOG(ERROR, "failed to write the body of POST[%s]", path);
+        return NULL;
     }
+
+    tlsuv_http_req_t *req = ziti_json_request(clt, "POST", path, cb, ctx);
+    tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
+    tlsuv_http_req_data(req, body, len, free_json_body);
     return req;
 }
 

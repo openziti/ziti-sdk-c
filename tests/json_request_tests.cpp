@@ -136,6 +136,22 @@ TEST_CASE("json-post-returns-the-request-for-more-headers", "[util][json_post]")
     CHECK(a.ok);
 }
 
+// an object that cannot be written as JSON is not a POST without a body: the caller gets no request, and nothing is sent
+TEST_CASE("json-post-starts-no-request-for-an-object-that-cannot-be-written", "[util][json_post]") {
+    FakeHttpServer server([](const std::string &, const std::string &) {
+        return json_response("200 OK", R"({"data":{"ok":true}})");
+    });
+    http_client c(server.url());
+
+    answer a;
+    tlsuv_http_req_t *req = ziti_json_post(&c.http, "/posted", nullptr,
+                                           get_ziti_verify_extend_cert_authenticator_req_meta(), on_answer, &a);
+    CHECK(req == nullptr);
+    run_loop_until(c.loop, [] { return false; }, 300);   // what would have been sent has the time to get there
+    CHECK(server.count("/posted") == 0);
+    CHECK_FALSE(a.called);
+}
+
 // Whatever stops a response after its headers (a reset, a request that is cancelled or times out) is a failure of the
 // transport, as it is before the headers: the code that the callback gets is the error, not the status of the headers.
 TEST_CASE("json-request-gives-a-transport-failure-for-a-body-that-is-cut-off", "[util][json_request]") {

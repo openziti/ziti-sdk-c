@@ -227,8 +227,12 @@ void cert_ext_client_extend(cert_ext_client_t *clt, const char *csr,
     EXT_LOG(DEBUG, "starting POST[%s]", cstr_str(&path));
     tlsuv_http_req_t *req = ziti_json_post_model(&clt->http, cstr_str(&path), ziti_extend_cert_authenticator_req,
                                                  &extend_req, ext_call_done, r);
-    set_token_headers(clt->ctrl, req);
     cstr_drop(&path);
+    if (req == NULL) {
+        fail_with(r, ZITI_INVALID_STATE, ziti_errorstr(ZITI_INVALID_STATE), "the request cannot be written");
+        return;
+    }
+    set_token_headers(clt->ctrl, req);
 }
 
 void cert_ext_client_verify(cert_ext_client_t *clt, const char *client_cert,
@@ -248,8 +252,12 @@ void cert_ext_client_verify(cert_ext_client_t *clt, const char *client_cert,
     tlsuv_http_req_t *req = ziti_json_post_model(&clt->http, cstr_str(&path),
                                                  ziti_verify_extend_cert_authenticator_req, &verify_req,
                                                  ext_call_done, r);
-    set_token_headers(clt->ctrl, req);
     cstr_drop(&path);
+    if (req == NULL) {
+        fail_with(r, ZITI_INVALID_STATE, ziti_errorstr(ZITI_INVALID_STATE), "the request cannot be written");
+        return;
+    }
+    set_token_headers(clt->ctrl, req);
 }
 
 void cert_ext_client_close(cert_ext_client_t *clt) {
