@@ -35,6 +35,7 @@ using namespace fake_controller;
 // only while it is fully authenticated
 extern "C" const char *ziti_get_api_session_token(ziti_context ztx);
 extern "C" void ziti_services_refresh(ziti_context ztx, bool now);
+extern "C" void ziti_force_api_session_refresh(ziti_context ztx);
 // ztx_test_helper.c: what the auth method reports
 extern "C" void ztx_test_lose_session(ziti_context ztx);
 extern "C" void ztx_test_restart_auth(ziti_context ztx);
@@ -75,6 +76,12 @@ namespace {
         // the authQueries of the sessions it issues (the MFA query of a login that waits for a code); set before the context runs
         std::string auth_queries = "[]";
 
+        // GET /current-api-session answers with the session of the last login (it is not found until this is set)
+        std::atomic<bool> serve_api_session{false};
+
+        // the api session it answers with says that the cert of the identity is to be extended
+        std::atomic<bool> extension_requested{false};
+
         // the requests whose path ends with `suffix`
         int count(const std::string &suffix) const { return server_.count(suffix); }
 
@@ -91,20 +98,39 @@ namespace {
             }
             if (ends_with(path, "/authenticate")) {
                 int n = ++authenticate_count;
-                time_t ctrl_now = time(nullptr) + (time_t) clock_offset;
-                std::string body =
-                        R"({"data":{"id":"fake-session-)" + std::to_string(n) + R"(","token":"fake-token-)" +
-                        std::to_string(n) + R"(","identityId":"fake-id",)" +
-                        R"("expiresAt":")" + iso8601(ctrl_now + (time_t) expires_in) + R"(",)" +
-                        R"("updatedAt":")" + iso8601(ctrl_now) + R"(",)" +
-                        R"("cachedLastActivityAt":")" + iso8601(ctrl_now) + R"(",)" +
-                        R"("authQueries":)" + auth_queries + R"(,"identity":{"id":"fake-id","name":"fake"}},"meta":{}})";
-                return json_response("200 OK", body);
+                return json_response("200 OK", session_body(n, clock_offset, expires_in, false));
             }
             if (ends_with(path, "/authenticate/mfa")) {
                 return mfa_reply;
             }
+            if (serve_api_session && ends_with(path, "/current-api-session")) {
+                return json_response("200 OK", session_body(authenticate_count, clock_offset, expires_in,
+                                                            extension_requested));
+            }
+            // what a context that stays logged in asks of it next: whether the services changed, and the services
+            if (serve_api_session && ends_with(path, "/current-api-session/service-updates")) {
+                return json_response("200 OK", R"({"data":{"lastChangeAt":"2026-10-30T12:00:00.000Z"},"meta":{}})");
+            }
+            if (serve_api_session && ends_with(path, "/services")) {
+                return json_response("200 OK", R"({"data":[],"meta":{}})");
+            }
+            if (ends_with(path, "/extend")) {
+                // the extension is asked for and turned down: nothing of it goes on
+                return api_error("400 Bad Request", "COULD_NOT_VALIDATE");
+            }
             return not_found();
+        }
+
+        std::string session_body(int n, int64_t clock_offset, int64_t expires_in, bool extension) const {
+            time_t ctrl_now = time(nullptr) + (time_t) clock_offset;
+            return R"({"data":{"id":"fake-session-)" + std::to_string(n) + R"(","token":"fake-token-)" +
+                   std::to_string(n) + R"(","identityId":"fake-id",)" +
+                   (extension ? R"("isCertExtendable":true,"isCertExtendRequested":true,"authenticatorId":"fake-auth",)"
+                              : "") +
+                   R"("expiresAt":")" + iso8601(ctrl_now + (time_t) expires_in) + R"(",)" +
+                   R"("updatedAt":")" + iso8601(ctrl_now) + R"(",)" +
+                   R"("cachedLastActivityAt":")" + iso8601(ctrl_now) + R"(",)" +
+                   R"("authQueries":)" + auth_queries + R"(,"identity":{"id":"fake-id","name":"fake"}},"meta":{}})";
         }
 
         FakeHttpServer server_;
@@ -313,4 +339,57 @@ TEST_CASE("legacy-auth-code-turned-down-on-a-login-that-waits-for-one-asks-again
     CHECK(asked_again);
     // the login is not over
     CHECK_FALSE(authenticated);
+}
+
+// The controller is asked to extend the cert of an identity that is online: the refresh of its api session says so, and
+// the context extends the cert (as it does with an OIDC login, which reports every refresh).
+TEST_CASE("legacy-auth-refresh-extends-the-cert-the-controller-asks-to-extend", "[legacy-auth][cert-extension]") {
+    FakeLegacyController ctrl(0, 1800);
+    ctrl.serve_api_session = true;
+
+    bool refreshed = false;
+    int extends_before_refresh = -1;
+    run_context(ctrl.url(), 5000, [&](const context_run &run) {
+        if (!refreshed) {
+            // the login is complete, and its api session said nothing of the extension
+            if (run.fully_authenticated > 0 && ctrl.count("/current-api-session") >= 1) {
+                extends_before_refresh = ctrl.count("/extend");
+                ctrl.extension_requested = true;
+                ziti_force_api_session_refresh(run.ztx);
+                refreshed = true;
+            }
+            return false;
+        }
+        return ctrl.count("/extend") > 0;
+    }, ZitiConfigEvent);
+
+    REQUIRE(refreshed);
+    CHECK(extends_before_refresh == 0);
+    CHECK(ctrl.count("/extend") == 1);
+    // one session through all of it
+    CHECK(ctrl.authenticate_count.load() == 1);
+}
+
+// control: a refresh that asks for nothing extends nothing
+TEST_CASE("legacy-auth-refresh-does-not-extend-a-cert-nobody-asked-to-extend", "[legacy-auth][cert-extension]") {
+    FakeLegacyController ctrl(0, 1800);
+    ctrl.serve_api_session = true;
+
+    bool refreshed = false;
+    uint64_t refreshed_at = 0;
+    run_context(ctrl.url(), 5000, [&](const context_run &run) {
+        uint64_t now = uv_now(test_loop());
+        if (!refreshed) {
+            if (run.fully_authenticated > 0 && ctrl.count("/current-api-session") >= 1) {
+                ziti_force_api_session_refresh(run.ztx);
+                refreshed = true;
+                refreshed_at = now;
+            }
+            return false;
+        }
+        return now - refreshed_at > 1000;
+    }, ZitiConfigEvent);
+
+    REQUIRE(refreshed);
+    CHECK(ctrl.count("/extend") == 0);
 }
