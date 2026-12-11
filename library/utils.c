@@ -29,6 +29,9 @@
 
 #if _WIN32
 #include <time.h>
+#else
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 
@@ -121,6 +124,9 @@ static const char *TLSUV_MODULE = "tlsuv";
 static model_map log_levels;
 static int ziti_log_lvl = ZITI_LOG_DEFAULT_LEVEL;
 static FILE *ziti_debug_out;
+#if !defined(_WIN32)
+static int ziti_debug_fd = -1;
+#endif
 static bool log_initialized = false;
 static uv_pid_t log_pid = 0;
 
@@ -304,6 +310,11 @@ static void init_debug() {
     }
 
     ziti_debug_out = stderr;
+#if !defined(_WIN32)
+    if (ziti_debug_fd == -1) {
+        ziti_debug_fd = fileno(ziti_debug_out);
+    }
+#endif
 
     starttime = uv_hrtime() / 1000000;
 }
@@ -380,11 +391,42 @@ void ziti_logger(int level, const char *module, const char *file, unsigned int l
 
 static void default_log_writer(int level, const char *loc, const char *msg, size_t msglen) {
     const char *elapsed = get_elapsed();
+#if !defined(_WIN32)
+    // write the line around the stream: a thread that fork() does not copy, such as the loop thread, must not hold the
+    // stream's lock then, or it stays held in the child (macOS does not reset it), which then hangs on stderr for good.
+    char head[256];
+    int headlen = snprintf(head, sizeof(head), "(%u)[%s] %7s %s ", log_pid, elapsed, level_labels[level], loc);
+    if (headlen < 0) {
+        return;
+    }
+    struct iovec line[] = {
+        {.iov_base = head, .iov_len = headlen < (int) sizeof(head) ? (size_t) headlen : sizeof(head) - 1},
+        {.iov_base = (void *) msg, .iov_len = msglen},
+        {.iov_base = "\n", .iov_len = 1},
+    };
+    struct iovec *iov = line;
+    int count = sizeof(line) / sizeof(line[0]);
+    while (count > 0) {
+        ssize_t n = writev(ziti_debug_fd, iov, count);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        while (count > 0 && (size_t) n >= iov->iov_len) {
+            n -= (ssize_t) iov->iov_len;
+            iov++;
+            count--;
+        }
+        if (count > 0) {
+            iov->iov_base = (char *) iov->iov_base + n;
+            iov->iov_len -= (size_t) n;
+        }
+    }
+#else
     // clear the stream's sticky error flag (which may have been set by any earlier failed write to the stream).
-    // on Darwin, fprintf() to an unbuffered stream with the error flag set silently drops short lines entirely
-    // and truncates long ones (losing the newline).
     clearerr(ziti_debug_out);
     fprintf(ziti_debug_out, "(%u)[%s] %7s %s %.*s\n", log_pid, elapsed, level_labels[level], loc, (unsigned int) msglen, msg);
+#endif
 }
 
 void tlsuv_logger(int level, const char *file, unsigned int line, const char *msg) {

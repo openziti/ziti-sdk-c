@@ -14,24 +14,55 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// A socket bound to a service is a real listening socket on the loopback. For every client of the service the library
+// connects to it and bridges the Ziti connection to its end of that connection, so the application takes the client
+// with accept(), or with Ziti_accept, which also gives the caller id. The library remembers the address of each of its
+// own ends: anything else that connects to the socket is not from Ziti, and Ziti_accept drops it.
+
 #include "zl.h"
 
 #include <ziti/ziti_log.h>
 
-#include "connect.h"
 #include "utils.h"
 
-struct backlog_entry_s {
-    struct ziti_sock_s *parent;
-    ziti_connection conn;
-    cstr caller_id;
-    future_t *accept_f;
-    TAILQ_ENTRY(backlog_entry_s) _next;
+// how long (ms) the loop waits for the socket to take a connection of the library: a loopback connection completes at
+// once, unless the backlog of the socket is full
+#define PEER_CONNECT_WAIT 10
+
+#if _WIN32
+#define connect_in_progress(e) ((e) == WSAEWOULDBLOCK || (e) == WSAEINPROGRESS)
+#else
+#include <fcntl.h>
+#define connect_in_progress(e) ((e) == EINPROGRESS)
+#endif
+
+// the address of the library's end of a connection to a listening socket
+struct peer_key {
+    uint16_t family;
+    uint16_t port;
+    uint8_t addr[16];
 };
 
-struct sock_info_s {
+// a client of a service, on its way to the application (loop thread only)
+struct zl_peer_s {
+    struct peer_key key;
+    bool registered;         // in `peers`: Ziti_accept can find it
+    ziti_socket_t server;    // the listening socket it connects to
+    cstr caller_id;
+    ziti_connection conn;    // the client, until it is bridged
+    uv_tcp_t tcp;            // the library's end
+    ziti_sock_t *accepted;   // the socket Ziti_accept gave the application, freed with the bridge
+};
+
+struct accept_req_s {
+    ziti_socket_t server;
     ziti_socket_t fd;
-    cstr peer;
+    struct sockaddr_storage peer;
+    char *caller;
+    int caller_len;
+
+    bool ours;  // the connection is from Ziti
+    int err;    // the server cannot accept (any more)
 };
 
 struct bind_req_s {
@@ -42,11 +73,56 @@ struct bind_req_s {
     cstr terminator;
 };
 
+// the library's ends of connections to listening sockets, by address (loop thread only)
+static model_map peers;
 
-static void do_ziti_accept(void *r, future_t *f, uv_loop_t *l);
 static void do_ziti_bind(struct bind_req_s *req, future_t *f, uv_loop_t *l);
 static void bind_req_drop(struct bind_req_s *req);
-static void on_bridge_close(void *ctx);
+
+static bool peer_key_init(struct peer_key *k, const struct sockaddr *addr) {
+    memset(k, 0, sizeof(*k));
+    switch (addr->sa_family) {
+    case AF_INET: {
+        const struct sockaddr_in *in4 = (const struct sockaddr_in *) addr;
+        k->family = AF_INET;
+        k->port = in4->sin_port;
+        memcpy(k->addr, &in4->sin_addr, sizeof(in4->sin_addr));
+        return true;
+    }
+    case AF_INET6: {
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *) addr;
+        k->family = AF_INET6;
+        k->port = in6->sin6_port;
+        memcpy(k->addr, &in6->sin6_addr, sizeof(in6->sin6_addr));
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+// the loopback address of the family, any port
+static int loopback_addr(int af, struct sockaddr_storage *addr, socklen_t *len) {
+    memset(addr, 0, sizeof(*addr));
+    switch (af) {
+    case AF_INET: {
+        struct sockaddr_in *in4 = (struct sockaddr_in *) addr;
+        in4->sin_family = AF_INET;
+        in4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        *len = sizeof(*in4);
+        return 0;
+    }
+    case AF_INET6: {
+        struct sockaddr_in6 *in6 = (struct sockaddr_in6 *) addr;
+        in6->sin6_family = AF_INET6;
+        in6->sin6_addr = in6addr_loopback;
+        *len = sizeof(*in6);
+        return 0;
+    }
+    default:
+        return EAFNOSUPPORT;
+    }
+}
 
 int Ziti_bind(ziti_socket_t socket, ziti_handle_t zh, const char *service, const char *terminator) {
     if (!zl_check_daemon()) {
@@ -89,13 +165,20 @@ static void do_ziti_listen(void *arg, future_t *f, uv_loop_t *l) {
     ziti_sock_t *zs = model_map_get_key(&ziti_sockets, &req->fd, sizeof(req->fd));
     if (zs == NULL) {
         fail_future(f, EBADF);
-    } else {
-        if (!zs->server) {
-            zs->server = true;
-        }
-        zs->max_pending = req->backlog;
-        complete_future(f, NULL, 0);
+        return;
     }
+    if (!zs->bound) {
+        fail_future(f, EINVAL);
+        return;
+    }
+    if (listen(zs->fd, req->backlog) != 0) {
+        int err = sock_error();
+        ZITI_LOG(WARN, "fd[%d] cannot listen: %d/%s", zs->fd, err, strerror(err));
+        fail_future(f, err);
+        return;
+    }
+    zs->server = true;
+    complete_future(f, NULL, 0);
 }
 
 int Ziti_listen(ziti_socket_t socket, int backlog) {
@@ -120,128 +203,347 @@ int Ziti_listen(ziti_socket_t socket, int backlog) {
     return err ? -1 : 0;
 }
 
-ziti_socket_t Ziti_accept(ziti_socket_t server, char *caller, int caller_len) {
-    future_t *f = schedule_on_loop(do_ziti_accept, (void *) (uintptr_t) server, true);
-    ZITI_LOG(DEBUG, "fd[%d] waiting for future[%p]", server, (void*)f);
-    ziti_socket_t clt = -1;
-    struct sock_info_s *si;
-    int err = await_future(f, (void **) &si);
-    ZITI_LOG(DEBUG, "fd[%d] future[%p] completed err = %d", server, (void*)f, err);
-
-    if (!err) {
-        clt = si->fd;
-        if (caller != NULL) {
-            snprintf(caller, caller_len, "%s", cstr_str(&si->peer));
-        }
-        ZITI_LOG(DEBUG, "fd[%d] future[%p] completed with caller %.*s", server, (void*)f, caller_len, caller);
-
-        cstr_drop(&si->peer);
-        free(si);
-        char b;
-
-        recv(server, &b, 1, 0);
+// the server socket can accept: it is a ziti socket that listens, and its server connection did not fail
+static void do_accept_check(void *arg, future_t *f, uv_loop_t *l) {
+    struct accept_req_s *req = arg;
+    ziti_sock_t *zs = model_map_get_key(&ziti_sockets, &req->server, sizeof(req->server));
+    if (zs == NULL) {
+        ZITI_LOG(WARN, "fd[%d] is not a ziti socket", req->server);
+        fail_future(f, EINVAL);
+    } else if (!zs->server) {
+        ZITI_LOG(WARN, "fd[%d] cannot accept on non-server socket", req->server);
+        fail_future(f, EBADF);
+    } else if (zs->error != 0) {
+        fail_future(f, zs->error);
+    } else {
+        complete_future(f, NULL, 0);
     }
-    destroy_future(f);
-    ZITI_LOG(DEBUG, "fd[%d] future[%p] returning clt[%d]", server, (void*)f, clt);
-
-    zl_set_error(err);
-    if (err != 0) {
-        set_errno(err);
-    }
-    return clt;
 }
 
-static void on_ziti_accept(ziti_connection client, int status) {
-    struct backlog_entry_s *pending = ziti_conn_data(client);
-    if (status != ZITI_OK) {
-        ZITI_LOG(WARN, "ziti_accept failed!");
-        // ziti accept failed, so just put the accept future back into accept_q
-        model_list_push(&pending->parent->accept_q, pending->accept_f);
+// the connection the server socket accepted is one of the library's: hand its client to the application
+static void do_accept_lookup(void *arg, future_t *f, uv_loop_t *l) {
+    struct accept_req_s *req = arg;
+    struct peer_key key;
+    struct zl_peer_s *p = NULL;
+    if (peer_key_init(&key, (struct sockaddr *) &req->peer)) {
+        p = model_map_get_key(&peers, &key, sizeof(key));
+    }
 
-        ziti_close(client, NULL);
-        cstr_drop(&pending->caller_id);
-        free(pending);
+    if (p == NULL || p->server != req->server) {
+        ziti_sock_t *zs = model_map_get_key(&ziti_sockets, &req->server, sizeof(req->server));
+        req->err = zs == NULL ? EINVAL : zs->error;
+        ZITI_LOG(WARN, "fd[%d] accepted fd[%d], a connection that is not from ziti: dropping it", req->server, req->fd);
+        complete_future(f, NULL, 0);
         return;
     }
 
-    ziti_socket_t fd, ziti_fd;
-    fd = socket(AF_INET, SOCK_STREAM, 0);
-    int rc = connect_socket(AF_INET, fd, &ziti_fd);
-    if (rc != 0) {
-        ZITI_LOG(WARN, "failed to connect client socket[%d]: %d", fd, rc);
-        fail_future(pending->accept_f, rc);
-        ziti_close(client, NULL);
-        cstr_drop(&pending->caller_id);
-        free(pending);
-        return;
-    }
-
-    ZITI_LOG(INFO, "bridging socket for fd[%d]", fd);
+    model_map_remove_key(&peers, &p->key, sizeof(p->key));
+    p->registered = false;
 
     NEWP(zs, ziti_sock_t);
-    zs->fd = fd;
-    zs->ziti_fd = ziti_fd;
-    ziti_conn_set_data(client, zs);
-    model_map_set_key(&ziti_sockets, &zs->fd, sizeof(zs->fd), zs);
-    ziti_conn_bridge_fds(client, zs->ziti_fd, zs->ziti_fd, on_bridge_close, zs);
-    NEWP(si, struct sock_info_s);
-    si->fd = zs->fd;
-    si->peer = pending->caller_id;
+    zs->fd = req->fd;
+    p->accepted = zs;
+    // an entry for the same fd belongs to a socket that was closed without Ziti_close
+    ziti_sock_t *stale = model_map_set_key(&ziti_sockets, &zs->fd, sizeof(zs->fd), zs);
+    if (stale) {
+        zl_socket_forget(stale);
+    }
 
-    ZITI_LOG(DEBUG, "completing accept future[%p] with fd[%d]", (void*)pending->accept_f, fd);
-    complete_future(pending->accept_f, si, 0);
-    free(pending);
+    if (req->caller != NULL && req->caller_len > 0) {
+        snprintf(req->caller, req->caller_len, "%s", cstr_str(&p->caller_id));
+    }
+    ZITI_LOG(DEBUG, "fd[%d] accepted fd[%d] for client[%s]", req->server, req->fd, cstr_str(&p->caller_id));
+    req->ours = true;
+    complete_future(f, NULL, 0);
 }
 
-static void do_ziti_accept(void *r, future_t *f, uv_loop_t *l) {
-    ziti_socket_t server_fd = (ziti_socket_t) (uintptr_t) r;
-    ziti_sock_t *zs = model_map_get_key(&ziti_sockets, &server_fd, sizeof(server_fd));
-    if (zs == NULL) {
-        ZITI_LOG(WARN, "fd[%d] is not a ziti socket", server_fd);
-        fail_future(f, EINVAL);
-        return;
+static int run_on_loop(loop_work_cb cb, struct accept_req_s *req) {
+    future_t *f = schedule_on_loop(cb, req, true);
+    int err = await_future(f, NULL);
+    destroy_future(f);
+    return err;
+}
+
+// A child forked after Ziti_listen has no loop, but the parent still connects every client of the service to the
+// socket: the system accept() takes them. The caller is not known here, and a connection that is not from Ziti is not
+// told apart.
+static ziti_socket_t forked_accept(ziti_socket_t server, char *caller, int caller_len) {
+    int err = 0;
+    switch (Ziti_check_socket(server)) {  // as the parent had it at fork()
+    case 0: err = EINVAL; break;
+    case 1: err = EBADF; break;
+    default: break;
     }
 
-    if (!zs->server) {
-        ZITI_LOG(WARN, "fd[%d] cannot so accept on non-server socket", server_fd);
-        fail_future(f, EBADF);
-        return;
+    if (err == 0) {
+        ziti_socket_t clt = accept(server, NULL, NULL);
+        if (clt != SOCKET_ERROR) {
+            if (caller != NULL && caller_len > 0) {
+                caller[0] = '\0';
+            }
+            zl_set_error(0);
+            return clt;
+        }
+        err = sock_error();
     }
 
-    while (model_list_size(&zs->backlog) > 0) {
-        struct backlog_entry_s *pending = model_list_pop(&zs->backlog);
-        ZITI_LOG(DEBUG, "server[%d]: pending connection[%s] for service[%s]",
-                 zs->fd, cstr_str(&pending->caller_id), cstr_str(&zs->service));
+    zl_set_error(err);
+    set_errno(err);
+    return SOCKET_ERROR;
+}
 
-        ziti_connection conn = pending->conn;
-        pending->accept_f = f;
-        ziti_conn_set_data(conn, pending);
-        int rc = ziti_accept(conn, on_ziti_accept, NULL);
+ziti_socket_t Ziti_accept(ziti_socket_t server, char *caller, int caller_len) {
+    if (zl_forked()) {
+        return forked_accept(server, caller, caller_len);
+    }
 
-        if (rc == ZITI_OK) {
-            return;
+    struct accept_req_s req = {
+        .server = server,
+        .caller = caller,
+        .caller_len = caller_len,
+    };
+
+    int err = run_on_loop(do_accept_check, &req);
+    while (err == 0) {
+        socklen_t len = sizeof(req.peer);
+        ziti_socket_t clt = accept(server, (struct sockaddr *) &req.peer, &len);
+        if (clt == SOCKET_ERROR) {
+            err = sock_error();
+#if _WIN32
+            // Ziti_last_error() has said EWOULDBLOCK for this on all platforms
+            if (err == WSAEWOULDBLOCK) err = EWOULDBLOCK;
+#endif
+            zl_set_error(err);
+            return SOCKET_ERROR;
         }
 
-        ZITI_LOG(DEBUG, "failed to accept: client conn[%d] gone? [%d/%s]", conn->conn_id, rc, ziti_errorstr(rc));
-        ziti_close(conn, NULL);
-        cstr_drop(&pending->caller_id);
-        free(pending);
+        req.fd = clt;
+        req.ours = false;
+        req.err = 0;
+        run_on_loop(do_accept_lookup, &req);
+        if (req.ours) {
+            zl_set_error(0);
+            return clt;
+        }
+
+        close(clt);
+        err = req.err;
     }
 
-    // no pending connections
-    if (model_list_size(&zs->backlog) == 0) {
-        bool blocking = zl_is_blocking(server_fd);
-        ZITI_LOG(DEBUG, "fd[%d] zl_is_blocking[%d]", server_fd, blocking);
+    zl_set_error(err);
+    set_errno(err);
+    return SOCKET_ERROR;
+}
 
-        ZITI_LOG(DEBUG, "no pending connections for server fd[%d]", server_fd);
-        if (blocking) {
-            model_list_append(&zs->accept_q, f);
+static void on_peer_closed(uv_handle_t *h) {
+    struct zl_peer_s *p = h->data;
+    cstr_drop(&p->caller_id);
+    free(p);
+}
+
+static void peer_unregister(struct zl_peer_s *p) {
+    if (p->registered) {
+        model_map_remove_key(&peers, &p->key, sizeof(p->key));
+        p->registered = false;
+    }
+}
+
+// the client does not make it to the application: close what there is of it
+static void peer_fail(struct zl_peer_s *p, const char *what, int err) {
+    ZITI_LOG(WARN, "fd[%d] client[%s]: %s failed: %d", p->server, cstr_str(&p->caller_id), what, err);
+    peer_unregister(p);
+    if (p->conn) {
+        ziti_conn_set_data(p->conn, NULL);
+        ziti_close(p->conn, NULL);
+        p->conn = NULL;
+    }
+    if (!uv_is_closing((uv_handle_t *) &p->tcp)) {
+        uv_close((uv_handle_t *) &p->tcp, on_peer_closed);
+    }
+}
+
+// the bridge is over: the library's end goes, and with it the socket Ziti_accept gave the application
+static void on_peer_bridge_close(uv_handle_t *h) {
+    struct zl_peer_s *p = h->data;
+    ZITI_LOG(DEBUG, "fd[%d] client[%s]: closed", p->server, cstr_str(&p->caller_id));
+    peer_unregister(p);
+    ziti_sock_t *zs = p->accepted;
+    if (zs) {
+        if (zs->fd != SOCKET_ERROR &&
+            model_map_get_key(&ziti_sockets, &zs->fd, sizeof(zs->fd)) == zs) {
+            model_map_remove_key(&ziti_sockets, &zs->fd, sizeof(zs->fd));
+        }
+        free(zs);
+        p->accepted = NULL;
+    }
+    uv_close(h, on_peer_closed);
+}
+
+static void on_peer_accepted(ziti_connection conn, int status) {
+    struct zl_peer_s *p = ziti_conn_data(conn);
+    if (p == NULL) {
+        return;
+    }
+
+    if (status != ZITI_OK) {
+        peer_fail(p, "ziti accept", status);
+        return;
+    }
+
+    int rc = ziti_conn_bridge(conn, (uv_handle_t *) &p->tcp, on_peer_bridge_close);
+    if (rc != ZITI_OK) {
+        ziti_conn_set_data_cb(conn, NULL);
+        peer_fail(p, "bridge", rc);
+        return;
+    }
+    // the bridge has it now
+    p->conn = NULL;
+}
+
+static socklen_t addr_len(const struct sockaddr_storage *addr) {
+    return addr->ss_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+}
+
+static int set_non_blocking(ziti_socket_t s) {
+#if _WIN32
+    u_long opt = 1;
+    return ioctlsocket(s, FIONBIO, &opt) == 0 ? 0 : sock_error();
+#else
+    int flags = fcntl(s, F_GETFL);
+    return flags != -1 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0 ? 0 : errno;
+#endif
+}
+
+// Connect the library's end to the listening socket, on a port of its own from the start, which Ziti_accept knows it
+// by. This is done here, on the loop, without waiting for a callback: the client is not accepted yet, and nothing
+// would tell if it went away in the meantime.
+static int peer_connect(ziti_sock_t *zs, struct zl_peer_s *p, ziti_socket_t *sock) {
+    struct sockaddr_storage local;
+    socklen_t len;
+    int rc = loopback_addr(zs->listen_addr.ss_family, &local, &len);
+    if (rc != 0) {
+        return rc;
+    }
+
+    ziti_socket_t s = socket(local.ss_family, SOCK_STREAM, 0);
+    if (s == SOCKET_ERROR) {
+        return sock_error();
+    }
+
+    if (bind(s, (struct sockaddr *) &local, len) != 0) {
+        rc = sock_error();
+        goto done;
+    }
+    len = sizeof(local);
+    if (getsockname(s, (struct sockaddr *) &local, &len) != 0) {
+        rc = sock_error();
+        goto done;
+    }
+    if (!peer_key_init(&p->key, (struct sockaddr *) &local)) {
+        rc = EAFNOSUPPORT;
+        goto done;
+    }
+    if ((rc = set_non_blocking(s)) != 0) {
+        goto done;
+    }
+
+    if (connect(s, (struct sockaddr *) &zs->listen_addr, addr_len(&zs->listen_addr)) != 0) {
+        rc = sock_error();
+        if (!connect_in_progress(rc)) {
+            goto done;
+        }
+
+        // the loopback takes it at once, unless the backlog of the socket is full
+        struct pollfd pfd = {
+            .fd = s,
+            .events = POLLOUT,
+        };
+        if (poll(&pfd, 1, PEER_CONNECT_WAIT) != 1) {
+            rc = err(ETIMEDOUT);
+            goto done;
+        }
+        int so_err = 0;
+        socklen_t so_len = sizeof(so_err);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *) &so_err, &so_len) != 0) {
+            rc = sock_error();
         } else {
-            fail_future(f, EWOULDBLOCK);
+            rc = so_err;
         }
+    }
+
+done:
+    if (rc != 0) {
+        close(s);
+    } else {
+        *sock = s;
+    }
+    return rc;
+}
+
+// connect to the listening socket for the client, accept the client once the socket took the connection
+static void peer_start(ziti_sock_t *zs, ziti_connection client, const ziti_client_ctx *clt_ctx) {
+    NEWP(p, struct zl_peer_s);
+    p->server = zs->fd;
+    p->conn = client;
+    p->caller_id = clt_ctx && clt_ctx->caller_id ? cstr_from(clt_ctx->caller_id) : cstr_init();
+    ZITI_LOG(DEBUG, "incoming client[%s] for service[%s]/fd[%d]", cstr_str(&p->caller_id), cstr_str(&zs->service),
+             zs->fd);
+
+    ziti_socket_t s = SOCKET_ERROR;
+    int rc = peer_connect(zs, p, &s);
+    if (rc == 0) {
+        rc = uv_tcp_init(zs->loop, &p->tcp);
+        if (rc != 0) {
+            close(s);
+        }
+    }
+    if (rc != 0) {
+        ZITI_LOG(WARN, "fd[%d] client[%s]: cannot connect to the socket: %d", zs->fd, cstr_str(&p->caller_id), rc);
+        ziti_close(client, NULL);
+        cstr_drop(&p->caller_id);
+        free(p);
+        return;
+    }
+    p->tcp.data = p;
+    ziti_conn_set_data(client, p);
+
+    rc = uv_tcp_open(&p->tcp, s);
+    if (rc != 0) {
+        close(s);
+        peer_fail(p, "connect", rc);
         return;
     }
 
+    model_map_set_key(&peers, &p->key, sizeof(p->key), p);
+    p->registered = true;
+
+    rc = ziti_accept(client, on_peer_accepted, NULL);
+    if (rc != ZITI_OK) {
+        peer_fail(p, "ziti accept", rc);
+    }
+}
+
+static void on_wake_connected(uv_connect_t *req, int status) {
+    if (!uv_is_closing((uv_handle_t *) req->handle)) {
+        uv_close((uv_handle_t *) req->handle, (uv_close_cb) free);
+    }
+    free(req);
+}
+
+// a connection that is not from Ziti, for an accept that waits on the socket of a failed server: Ziti_accept drops
+// it and reports the failure
+static void wake_accept(ziti_sock_t *zs) {
+    NEWP(tcp, uv_tcp_t);
+    NEWP(req, uv_connect_t);
+    if (uv_tcp_init(zs->loop, tcp) != 0) {
+        free(tcp);
+        free(req);
+        return;
+    }
+    if (uv_tcp_connect(req, tcp, (struct sockaddr *) &zs->listen_addr, on_wake_connected) != 0) {
+        uv_close((uv_handle_t *) tcp, (uv_close_cb) free);
+        free(req);
+    }
 }
 
 // The server connection failed: nothing will be accepted from it any more. The SDK keeps a failed server connection, and
@@ -252,19 +554,18 @@ static void close_server(ziti_connection server) {
     ziti_close(server, NULL);
 }
 
-// whoever waits for a client of this server will not get one: fail the accepts that wait, close the clients that do not
-static void drop_pending(ziti_sock_t *server_sock, int status) {
-    future_t *accept_f;
-    while ((accept_f = model_list_pop(&server_sock->accept_q)) != NULL) {
-        fail_future(accept_f, status);
+void zl_socket_forget(ziti_sock_t *zs) {
+    zs->fd = SOCKET_ERROR;
+    if (!zs->bound) {
+        // an accepted socket belongs to its bridge, which frees it when it closes
+        return;
     }
-
-    struct backlog_entry_s *pending;
-    while ((pending = model_list_pop(&server_sock->backlog)) != NULL) {
-        ziti_close(pending->conn, NULL);
-        cstr_drop(&pending->caller_id);
-        free(pending);
+    if (zs->conn) {
+        close_server(zs->conn);
+        zs->conn = NULL;
     }
+    cstr_drop(&zs->service);
+    free(zs);
 }
 
 static void on_ziti_client(ziti_connection server, ziti_connection client, int status, const ziti_client_ctx *clt_ctx) {
@@ -279,52 +580,52 @@ static void on_ziti_client(ziti_connection server, ziti_connection client, int s
     if (status != ZITI_OK) {
         ZITI_LOG(ERROR, "closing server fd[%d]: failed to accept client [%d/%s]", server_sock->fd, status, ziti_errorstr(status));
         close_server(server);
-        drop_pending(server_sock, status);
-        on_bridge_close(server_sock);
-        return;
-    }
-
-
-    NEWP(pending, struct backlog_entry_s);
-    pending->parent = server_sock;
-    pending->conn = client;
-    pending->caller_id = clt_ctx && clt_ctx->caller_id ? cstr_from(clt_ctx->caller_id) : cstr_init();
-    ZITI_LOG(DEBUG, "incoming client[%s] for service[%s]/fd[%d]", cstr_str(&pending->caller_id),
-             cstr_str(&server_sock->service), server_sock->fd);
-
-    char notify = 1;
-    future_t *accept_f = model_list_pop(&server_sock->accept_q);
-    if (accept_f) {
-        ZITI_LOG(DEBUG, "found waiting accept for fd[%d]", server_sock->fd);
-
-        pending->accept_f = accept_f;
-
-        ziti_conn_set_data(client, pending);
-        // this should not happen but check anyway
-        if (ziti_accept(client, on_ziti_accept, NULL) != ZITI_OK) {
-            ZITI_LOG(WARN, "ziti_accept() failed unexpectedly");
-            ziti_close(client, NULL);
-            cstr_drop(&pending->caller_id);
-            free(pending);
-            model_list_push(&server_sock->accept_q, accept_f);
-            return;
+        server_sock->conn = NULL;
+        server_sock->error = status;
+        if (server_sock->server) {
+            wake_accept(server_sock);
         }
-        send(server_sock->ziti_fd, &notify, sizeof(notify), 0);
         return;
     }
 
-    if (model_list_size(&server_sock->backlog) < server_sock->max_pending) {
-        ZITI_LOG(DEBUG, "server[%d] no active accept: putting connection in backlog and sending notify", server_sock->fd);
-        model_list_append(&server_sock->backlog, pending);
-        send(server_sock->ziti_fd, &notify, sizeof(notify), 0);
-    } else {
-        ZITI_LOG(DEBUG, "accept backlog is full, client[%s] rejected", clt_ctx->caller_id);
+    if (!server_sock->server) {
+        ZITI_LOG(DEBUG, "fd[%d] does not listen yet: client[%s] rejected", server_sock->fd,
+                 clt_ctx && clt_ctx->caller_id ? clt_ctx->caller_id : "");
         ziti_close(client, NULL);
+        return;
     }
+
+    peer_start(server_sock, client, clt_ctx);
+}
+
+// the socket listens on a port of the loopback, where the library connects to it for every client
+static int bind_loopback(ziti_sock_t *zs) {
+    struct sockaddr_storage addr;
+    socklen_t len;
+    int rc = loopback_addr(zl_socket_af(zs->fd), &addr, &len);
+    if (rc != 0) {
+        return rc;
+    }
+    if (bind(zs->fd, (struct sockaddr *) &addr, len) != 0) {
+        return sock_error();
+    }
+    len = sizeof(zs->listen_addr);
+    if (getsockname(zs->fd, (struct sockaddr *) &zs->listen_addr, &len) != 0) {
+        return sock_error();
+    }
+    return 0;
 }
 
 static void on_ziti_bind(ziti_connection server, int status) {
     ziti_sock_t *zs = ziti_conn_data(server);
+
+    if (status == ZITI_OK) {
+        int rc = bind_loopback(zs);
+        if (rc != 0) {
+            ZITI_LOG(WARN, "fd[%d] cannot listen on the loopback: %d/%s", zs->fd, rc, strerror(rc));
+            status = rc;
+        }
+    }
 
     if (status != ZITI_OK) {
         ZITI_LOG(WARN, "failed to bind fd[%d] to service[%s] err[%d/%s]", zs->fd, cstr_str(&zs->service), status, ziti_errorstr(status));
@@ -333,7 +634,7 @@ static void on_ziti_bind(ziti_connection server, int status) {
         cstr_drop(&zs->service);
         free(zs);
     } else {
-        connect_socket(AF_INET, zs->fd, &zs->ziti_fd);
+        zs->bound = true;
         model_map_set_key(&ziti_sockets, &zs->fd, sizeof(zs->fd), zs);
 
         ZITI_LOG(DEBUG, "successfully bound fd[%d] to service[%s]", zs->fd, cstr_str(&zs->service));
@@ -357,6 +658,7 @@ static void do_ziti_bind(struct bind_req_s *req, future_t *f, uv_loop_t *l) {
 
     zs = calloc(1, sizeof(*zs));
     zs->fd = req->fd;
+    zs->loop = l;
     cstr_copy(&zs->service, req->service);
     zs->f = f;
 
@@ -372,20 +674,3 @@ static void bind_req_drop(struct bind_req_s *req) {
     cstr_drop(&req->service);
     cstr_drop(&req->terminator);
 }
-
-static void on_bridge_close(void *ctx) {
-    ziti_sock_t *zs = ctx;
-    ZITI_LOG(DEBUG, "closed conn for socket(%d)", zs->fd);
-    model_map_remove_key(&ziti_sockets, &zs->fd, sizeof(zs->fd));
-#if _WIN32
-    closesocket(zs->ziti_fd);
-#else
-    close(zs->ziti_fd);
-#endif
-    cstr_drop(&zs->service);
-    free(zs);
-}
-
-
-
-

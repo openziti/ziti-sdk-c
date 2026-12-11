@@ -166,3 +166,69 @@ TEST_CASE("jwt_payload", "[util]") {
         CHECK_THAT(jwt_payload("legacy-token"), Catch::Matchers::Equals("<legacy token>"));
     }
 }
+
+#if !defined(_WIN32)
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+
+// fork() copies only the forking thread: a lock that another thread held to write a log line stays held in the child
+TEST_CASE("a forked child logs while another thread logs", "[util]") {
+    const char *label = ziti_log_level_label();
+    std::string level = label ? label : "";
+    ziti_log_init(nullptr, INFO, nullptr);
+
+    // many lines: send them nowhere
+    int saved = dup(STDERR_FILENO);
+    int devnull = open("/dev/null", O_WRONLY);
+    REQUIRE(saved != -1);
+    REQUIRE(devnull != -1);
+    dup2(devnull, STDERR_FILENO);
+    close(devnull);
+
+    std::atomic<bool> logging{true};
+    std::thread logger([&logging] {
+        while (logging) {
+            ZITI_LOG(INFO, "a line from another thread");
+        }
+    });
+
+    int stuck = 0;
+    for (int i = 0; i < 20; i++) {
+        pid_t child = fork();
+        if (child == 0) {
+            ZITI_LOG(INFO, "a line from the child");
+            fflush(stderr);  // as exit() does
+            _exit(0);
+        }
+        if (child == -1) {
+            break;
+        }
+
+        int status = 0;
+        pid_t done = 0;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while ((done = waitpid(child, &status, WNOHANG)) == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (done == 0) {
+            stuck++;
+            kill(child, SIGKILL);
+            waitpid(child, &status, 0);
+        }
+    }
+
+    logging = false;
+    logger.join();
+    dup2(saved, STDERR_FILENO);
+    close(saved);
+    if (!level.empty()) {
+        ziti_log_set_level_by_label(level.c_str());
+    }
+
+    CHECK(stuck == 0);
+}
+#endif

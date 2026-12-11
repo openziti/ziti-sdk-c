@@ -119,19 +119,18 @@ struct pending_enroll {
     uv_timer_t *wait_timer; // ... for this long
 };
 
+// a socket bound to a service (and the socket Ziti_accept gave for a client of it)
 typedef struct ziti_sock_s {
     ziti_socket_t fd;
-    ziti_socket_t ziti_fd;
-    future_t *f;
-    ziti_context ztx;
-    ziti_connection conn;
+    future_t *f;            // the bind in progress
+    uv_loop_t *loop;
+    ziti_connection conn;   // the server connection, NULL once it failed
 
     cstr service;
-    bool server;
-    int max_pending;
-    model_list backlog;
-    model_list accept_q;
-
+    bool bound;             // bound to a service: owned by ziti_sockets (an accepted socket is owned by its bridge)
+    bool server;            // listening
+    int error;              // the server connection failed with it
+    struct sockaddr_storage listen_addr; // the port of the loopback the socket listens on
 } ziti_sock_t;
 
 extern model_map ziti_contexts;
@@ -146,18 +145,17 @@ future_t *schedule_on_loop(loop_work_cb cb, void *arg, bool wait);
 
 ztx_wrap_t *zl_find_wrap(ziti_handle_t handle);
 
-/**
- * create bridge socket and connect client socket to it
- * @param af address family
- * @param clt_sock client socket
- * @param ziti_sock[out] bridge socket
- * @return
- */
-int connect_socket(int af, ziti_socket_t clt_sock, ziti_socket_t *ziti_sock);
-bool zl_is_blocking(ziti_socket_t s);
+// the socket was taken out of ziti_sockets: the fd is closed, or is a new socket now (loop thread only)
+void zl_socket_forget(ziti_sock_t *zs);
 int zl_socket_af(ziti_socket_t s);
 void zl_set_error(int err);
 bool zl_check_daemon();
+
+// The process is a child forked from one that ran the library (e.g. a worker of a prefork server). fork() copies only
+// the thread that calls it, so there is no loop thread here, and the library state is a copy of the parent's: it is
+// never run or changed here. A listening Ziti socket still takes the clients the parent connects to it (Ziti_accept),
+// and plain sockets keep working; Ziti calls fail.
+bool zl_forked(void);
 
 ZITI_FUNC
 const char *Ziti_lookup(in_addr_t addr);

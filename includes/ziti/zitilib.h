@@ -50,6 +50,11 @@ typedef int ziti_socket_t;
  * @brief Initialize Ziti library.
  *
  * Creates a background processing thread for Ziti processing.
+ *
+ * A child forked from a process that initialized the library (e.g. the worker of a prefork server) does not run it:
+ * fork() does not copy the processing thread. There, [Ziti_accept()] takes the clients of a socket that listened before
+ * the fork, [Ziti_socket()] gives a plain socket, [Ziti_close()] closes the child's copy of a Ziti socket, and the other
+ * calls fail ([ZITI_INVALID_STATE]) or leave the work to the system (names, connections to plain addresses).
  */
 ZITI_FUNC
 void Ziti_lib_init(void);
@@ -346,6 +351,10 @@ int Ziti_connect_sockaddr(ziti_socket_t socket, const struct sockaddr *addr, int
 
 /**
  * @brief Bind socket to a Ziti service
+ *
+ * The socket is bound to a port of the loopback (127.0.0.1, or ::1 for an IPv6 socket): after [Ziti_listen()] it is a
+ * real listening socket, where the library connects for every client of the service.
+ *
  * @param socket socket handle created with [Ziti_socket()]
  * @param ztx Ziti context
  * @param service service name provided by [ztx]
@@ -357,6 +366,10 @@ int Ziti_bind(ziti_socket_t socket, ziti_handle_t ztx, const char *service, cons
 
 /**
  * @brief marks the [socket] as a socket able to accept incoming connections
+ *
+ * The socket listens like any other: poll()/select() report a client as readable, and the accept() of the system takes
+ * it as well as [Ziti_accept()] does. Clients that arrive before the socket listens are turned down.
+ *
  * @param socket a file descriptor created with [Ziti_socket()] and bound to a service with [Ziti_bind] or [Ziti_bind_addr]
  * @param backlog maximum size of the queue of pending connections.
  * @return On success, 0 is returned. On error -1, is returned and [Ziti_last_error()] is set to actual code.
@@ -367,11 +380,16 @@ int Ziti_listen(ziti_socket_t socket, int backlog);
 /**
  * @brief accept a client Ziti connection as a socket
  *
- * Extracts the first [ziti_connection] from pending queue, accepts it, and opens a new socket fd for it.
+ * Accepts the next connection of the listening [socket], and gives the caller ID of its client. A connection that does
+ * not come from Ziti (another program on the host can connect to the loopback port) is closed and skipped; the
+ * accept() of the system would return it.
  *
  * If no pending connection requests are present, behavior depends on whether [socket] is marked non-blocking.
  * - marked as non-blocking: fails with error code EAGAIN or EWOULDBLOCK.
  * - not marked as non-blocking: blocks until a connection request is present.
+ *
+ * In a child forked after [Ziti_listen()], the parent goes on connecting the clients to the socket and this takes them
+ * with the accept() of the system: [caller] is left empty, and connections that do not come from Ziti are not skipped.
  *
  * @param socket socket created with [Ziti_socket()], bound to a service with [Ziti_bind()] or [Ziti_bind_addr()], and is listening after [Ziti_listen()]
  * @param caller buffer to store caller ID (dialing identity name)
