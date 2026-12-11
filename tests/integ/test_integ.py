@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import subprocess
+import sys
 import threading
 import pytest
 
@@ -114,6 +115,43 @@ def test_zitilib_bind(client_identity, test_service, tmp_path):
     env['test_client']=client_identity['path']
     env['test_service']=test_service['name']
     run_catch_test(env, tmp_path, "zl-bind")
+
+
+def test_zitilib_listen(client_identity, server_identity, test_service, tmp_path):
+    env = dict()
+    env['test_server']=server_identity['path']
+    env['test_client']=client_identity['path']
+    env['test_client_name']=client_identity['name']
+    env['test_service']=test_service['name']
+    run_catch_test(env, tmp_path, "zl-listen")
+
+
+def test_zitilib_accept(client_identity, server_identity, test_service, tmp_path):
+    env = dict()
+    env['test_server']=server_identity['path']
+    env['test_client']=client_identity['path']
+    env['test_client_name']=client_identity['name']
+    env['test_service']=test_service['name']
+    run_catch_test(env, tmp_path, "zl-accept")
+
+
+def test_zitilib_accept_ipv6(client_identity, server_identity, test_service, tmp_path):
+    env = dict()
+    env['test_server']=server_identity['path']
+    env['test_client']=client_identity['path']
+    env['test_client_name']=client_identity['name']
+    env['test_service']=test_service['name']
+    run_catch_test(env, tmp_path, "zl-accept-ipv6")
+
+
+@pytest.mark.skipif(sys.platform == 'win32', reason='no fork() on Windows')
+def test_zitilib_fork(client_identity, server_identity, test_service, tmp_path):
+    env = dict()
+    env['test_server']=server_identity['path']
+    env['test_client']=client_identity['path']
+    env['test_client_name']=client_identity['name']
+    env['test_service']=test_service['name']
+    run_catch_test(env, tmp_path, "zl-fork")
 
 
 def test_controller(client_identity, test_service, service_terminators, tmp_path):

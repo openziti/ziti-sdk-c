@@ -49,10 +49,25 @@ typedef struct queue_elem_s {
 static void process_on_loop(uv_async_t *async);
 static void looper(void *arg);
 
+#if !defined(_WIN32)
+static bool forked;
+
+static void child_init(void) {
+    forked = true;
+}
+#endif
+
+bool zl_forked(void) {
+#if defined(_WIN32)
+    return false;
+#else
+    return forked;
+#endif
+}
 
 static void internal_init() {
-#if defined(PTHREAD_ONCE_INIT)
-//    pthread_atfork(NULL, NULL, child_init);
+#if !defined(_WIN32)
+    pthread_atfork(NULL, NULL, child_init);
 #endif
     uv_key_create(&err_key);
     uv_mutex_init(&q_mut);
@@ -62,6 +77,11 @@ static void internal_init() {
 
 void Ziti_lib_init(void) {
     uv_once(&init, internal_init);
+    if (zl_forked()) {
+        // the parent's loop thread did not come along, and the parent's library state is not this process's to run
+        zl_set_error(ZITI_INVALID_STATE);
+        return;
+    }
 
     c_with(uv_mutex_lock(&loop_lock), uv_mutex_unlock(&loop_lock)) {
         if (daemon_thread == INVALID_THREAD) {
@@ -76,6 +96,13 @@ future_t *schedule_on_loop(loop_work_cb cb, void *arg, bool wait) {
     future_t *f = NULL;
     if (wait) {
         f = new_future();
+    }
+
+    if (zl_forked()) {
+        // no loop thread to run the work: it is dropped, and a caller that waits gets ENOTSUP
+        ZITI_LOG(DEBUG, "no loop in a forked child");
+        complete_future(f, NULL, ENOTSUP);
+        return f;
     }
 
     queue_elem_t *el = calloc(1, sizeof(queue_elem_t));
@@ -169,6 +196,11 @@ void do_shutdown(void *args, future_t *f, uv_loop_t *l) {
 }
 
 void Ziti_lib_shutdown(void) {
+    if (zl_forked()) {
+        // the library state is the parent's: nothing of it runs in this process
+        return;
+    }
+
     uv_thread_t t;
     c_with(uv_mutex_lock(&loop_lock), uv_mutex_unlock(&loop_lock)) {
         t = daemon_thread;
@@ -193,6 +225,10 @@ void zl_set_error(int err) {
 }
 
 bool zl_check_daemon() {
+    if (zl_forked()) {
+        return false;
+    }
+
     uv_thread_t t;
     c_with(uv_mutex_lock(&loop_lock), uv_mutex_unlock(&loop_lock)) {
             t = daemon_thread;
