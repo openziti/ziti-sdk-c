@@ -320,8 +320,16 @@ void ZlAcceptTestCase::accept_clients(int af) {
 }
 
 #if !defined(_WIN32)
+#if defined(__SANITIZE_ADDRESS__)
+#define ZL_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ZL_TEST_ASAN 1
+#endif
+#endif
+
 namespace {
-// what the forked child found, as its exit code
+// what the forked child found
 enum child_step {
     CHILD_OK = 0,
     CHILD_SOCKET = 10,   // Ziti_socket did not make a plain socket
@@ -335,8 +343,7 @@ enum child_step {
     CHILD_CLOSE,         // Ziti_close of the server socket failed
 };
 
-// Runs in the child: no Catch2 here. It ends with _exit(), which also leaves out libuv's exit handler: that one aborts in
-// a forked child (uv__threadpool_cleanup joins the parent's threads).
+// Runs in the child: no Catch2 here.
 int forked_child(ziti_socket_t server, ziti_handle_t client_ztx, const char *srv) {
     ziti_socket_t s = Ziti_socket(SOCK_STREAM);
     if (s == INVALID_ZITI_SOCKET) return CHILD_SOCKET;
@@ -392,12 +399,23 @@ TEST_CASE_METHOD(ZitilibTestCase, "zitilib: a forked child accepts ziti clients"
         close(clt);
     }
 
+    int result[2];  // the child's step, apart from its exit code
+    REQUIRE(pipe(result) == 0);
     fflush(nullptr);
     pid_t child = fork();
     REQUIRE(child != -1);
     if (child == 0) {
-        _exit(forked_child(server, client_ztx, srv));
+        close(result[0]);
+        int step = forked_child(server, client_ztx, srv);
+        (void) !write(result[1], &step, sizeof(step));
+        close(result[1]);
+        // exit() runs libuv's exit handler, which used to abort (macOS) or hang (Linux) in a forked child
+        exit(step);
     }
+    close(result[1]);
+    DEFER {
+        close(result[0]);
+    };
 
     ziti_socket_t clt = dial(client_ztx, srv);
     DEFER {
@@ -420,7 +438,14 @@ TEST_CASE_METHOD(ZitilibTestCase, "zitilib: a forked child accepts ziti clients"
     INFO("child status " << status);
     REQUIRE_FALSE(WIFSIGNALED(status));
     REQUIRE(WIFEXITED(status));
-    CHECK(WEXITSTATUS(status) == CHILD_OK);
+    int step = -1;
+    REQUIRE(read(result[0], &step, sizeof(step)) == (ssize_t) sizeof(step));
+    CHECK(step == CHILD_OK);
+#if !defined(ZL_TEST_ASAN)
+    // LeakSanitizer sets the exit code in the child: it takes the parent's thread-local state (e.g. OpenSSL's error
+    // queue of the loop thread, a thread the child does not have) for leaks
+    CHECK(WEXITSTATUS(status) == step);
+#endif
 
     std::string got;
     char buf[256];

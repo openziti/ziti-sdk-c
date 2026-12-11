@@ -52,8 +52,29 @@ static void looper(void *arg);
 #if !defined(_WIN32)
 static bool forked;
 
+static void no_work(uv_work_t *req) {
+    (void) req;
+}
+
+// libuv up to 1.53 keeps the parent's threadpool threads in a forked child, and its exit handler
+// (uv_library_shutdown) joins them: that aborts (macOS) or never returns (Linux). Start a threadpool of the child's own
+// before that handler runs, so it joins threads that exist. Fixed in libuv after 1.53.0 (libuv#5438), where this only
+// starts a threadpool that is not needed.
+static void child_threadpool(void) {
+    uv_loop_t l;
+    uv_work_t req;
+    if (uv_loop_init(&l) != 0) {
+        return;
+    }
+    if (uv_queue_work(&l, &req, no_work, NULL) == 0) {
+        uv_run(&l, UV_RUN_DEFAULT);
+    }
+    uv_loop_close(&l);
+}
+
 static void child_init(void) {
     forked = true;
+    atexit(child_threadpool);
 }
 #endif
 
