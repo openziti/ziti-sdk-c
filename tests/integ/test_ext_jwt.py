@@ -79,23 +79,6 @@ def _request(method, url, *, headers=None, body=None, form=None):
         return e.code, e.headers, e.read().decode()
 
 
-def _request_to_loopback(url):
-    """``GET`` an url of ``localhost``, on whichever loopback address something listens.
-
-    The SDK's login listener is on the IPv6 loopback, and a browser tries every address of ``localhost``.
-    This resolver does not: where ``/etc/hosts`` has ``localhost`` for ``127.0.0.1`` only (Ubuntu's default),
-    ``localhost`` would never get there.
-    """
-    parts = urllib.parse.urlsplit(url)
-    failure = None
-    for host in ("[::1]", "127.0.0.1"):
-        try:
-            return _request("GET", parts._replace(netloc=f"{host}:{parts.port}").geturl())
-        except OSError as e:  # nothing listens there
-            failure = e
-    raise failure
-
-
 def ctrl_login(token):
     """Log in to the controller's OIDC provider with an external jwt, the way ``library/oidc.c`` does.
 
@@ -176,7 +159,9 @@ def start_browser(idp, user, url_file):
                 assert time.monotonic() < deadline, "the SDK gave out no login url"
                 time.sleep(0.05)
             redirect = idp.login(url_file.read_text().strip(), user)
-            delivered["status"], _, delivered["text"] = _request_to_loopback(redirect)
+            # the redirect names ``localhost``: like a browser, this tries each address it has here in turn, so the
+            # SDK's listener has to be on one of them (on Ubuntu ``localhost`` is ``127.0.0.1`` only)
+            delivered["status"], _, delivered["text"] = _request("GET", redirect)
         except Exception as e:  # reported by the test, this is not its thread
             delivered["error"] = e
 
