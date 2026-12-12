@@ -113,7 +113,7 @@ TEST_CASE_METHOD(AuthTests, "oidc", "[auth]") {
     REQUIRE(oidc_client_start(&oidcClient, [](oidc_client_t *clt, enum oidc_status status, const void *d) {
         auto out = static_cast<std::string *>(clt->data);
         if (status == OIDC_TOKEN_OK) {
-            *out = static_cast<const char *>(d);
+            *out = zt_credentials_token(static_cast<const ziti_credential_t *>(d));
         }
     }) == 0);
 

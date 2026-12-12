@@ -43,6 +43,14 @@ typedef enum {
 
 typedef struct ziti_ctx *ziti_context;
 typedef struct ziti_auth_method_s ziti_auth_method_t;
+// data depends on the state:
+//   ZitiAuthStateFullyAuthenticated:       const ziti_credential_t * - the head of a chain (next) of everything the authentication
+//                                          produced: the bearer token (JWT or legacy session), which
+//                                          zt_credentials_token() reads. Borrowed for the duration of the
+//                                          call: copy what you keep.
+//   ZitiAuthStatePartiallyAuthenticated:   const ziti_auth_query_mfa *
+//   ZitiAuthStateUnauthenticated,
+//   ZitiAuthImpossibleToAuthenticate:      const ziti_error *
 typedef void (*auth_state_cb)(void *ctx, ziti_auth_state, const void *data);
 typedef void (*auth_mfa_cb)(void *ctx, int status);
 

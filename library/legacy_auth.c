@@ -336,7 +336,10 @@ static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_obj
                 }
                 // every refresh is reported, as the OIDC auth method does with its tokens: the context looks at the
                 // api session of the controller each time (it is how the controller asks to extend the identity cert)
-                auth->cb(auth->ctx, ZitiAuthStateFullyAuthenticated, auth->session->token);
+                ziti_credential_t cred;
+                zt_credential_from_legacy(auth->session, &cred);
+                auth->cb(auth->ctx, ZitiAuthStateFullyAuthenticated, &cred);
+                zt_credential_drop(&cred);
             }
             free_ziti_api_session_ptr(old_session);
             delay = refresh_delay(auth, auth->session);

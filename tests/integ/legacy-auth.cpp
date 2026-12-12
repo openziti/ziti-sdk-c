@@ -221,7 +221,7 @@ protected:
                     break;
                 }
                 case ZitiAuthStateFullyAuthenticated:
-                    r->api_session = static_cast<const char *>(data);
+                    r->api_session = zt_credentials_token(static_cast<const ziti_credential_t *>(data));
                     break;
                 case ZitiAuthStateUnauthenticated:
                 case ZitiAuthImpossibleToAuthenticate:

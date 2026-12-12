@@ -16,6 +16,7 @@
 #include "catch2/matchers/catch_matchers_string.hpp"
 #include <catch2/generators/catch_generators.hpp>
 #include <cstring>
+#include <string>
 #include "internal_model.h"
 #include <jwt.h>
 #include "credentials.h"
@@ -183,4 +184,59 @@ TEST_CASE("jwt cred", "[model]") {
     CHECK(cred.type == ZITI_CRED_TYPE_JWT);
     CHECK(cstr_equals(&cred.jwt.issuer, "https://fd200fd3-a2d9-457f-bc0b-f9b8ee7d2898.production.netfoundry.io:443"));
     zt_credential_drop(&cred);
+}
+
+TEST_CASE("credential chain: token from a JWT credential", "[model]") {
+    ziti_credential_t cred{};
+    REQUIRE(zt_credential_from_jwt(jwt, &cred) == 0);
+
+    CHECK(std::string(zt_credentials_token(&cred)) == jwt);
+
+    zt_credential_drop(&cred);
+}
+
+TEST_CASE("credential chain: token skips credentials that are not tokens", "[model]") {
+    ziti_credential_t cred{};
+    REQUIRE(zt_credential_from_jwt(jwt, &cred) == 0);
+    ziti_credential_t cert_only{}; // carries no token, nothing to drop
+    cert_only.type = ZITI_CRED_TYPE_X509;
+    cert_only.next = &cred;
+
+    CHECK(std::string(zt_credentials_token(&cert_only)) == jwt);
+
+    zt_credential_drop(&cred);
+}
+
+TEST_CASE("credential chain: legacy session token", "[model]") {
+    ziti_api_session session{};
+    session.id = (char *) "legacy-id";
+    session.token = (char *) "legacy-token";
+    ziti_credential_t cred{};
+    REQUIRE(zt_credential_from_legacy(&session, &cred) == 0);
+
+    CHECK(std::string(zt_credentials_token(&cred)) == "legacy-token");
+
+    zt_credential_drop(&cred);
+}
+
+TEST_CASE("credential chain: constructors start a chain of one, drop does not follow the link", "[model]") {
+    ziti_credential_t cred{};
+    REQUIRE(zt_credential_from_jwt(jwt, &cred) == 0);
+    CHECK(cred.next == nullptr);
+
+    // the link points at a credential somebody else owns: dropping this one leaves that one alone
+    ziti_credential_t other{};
+    REQUIRE(zt_credential_from_jwt(jwt, &other) == 0);
+    cred.next = &other;
+    zt_credential_drop(&cred);
+    CHECK(cstr_str(&other.jwt.encoded) != nullptr);
+    CHECK(std::string(cstr_str(&other.jwt.encoded)) == jwt);
+    zt_credential_drop(&other);
+}
+
+TEST_CASE("credential chain: empty and NULL", "[model]") {
+    ziti_credential_t no_token{};
+    no_token.type = ZITI_CRED_TYPE_X509;
+    CHECK(zt_credentials_token(&no_token) == nullptr);
+    CHECK(zt_credentials_token(nullptr) == nullptr);
 }

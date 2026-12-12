@@ -483,7 +483,7 @@ struct TestClient {
             auto *r = (AuthResult *) c->data;
             r->calls++;
             r->status = status;
-            if (status == OIDC_TOKEN_OK && data) r->token = (const char *) data;
+            if (status == OIDC_TOKEN_OK && data) r->token = zt_credentials_token((const ziti_credential_t *) data);
         });
     }
 

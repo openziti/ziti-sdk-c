@@ -2797,20 +2797,23 @@ void ztx_auth_state_cb(void *ctx, ziti_auth_state state, const void *data) {
             message = "partially authenticated";
             break;
         }
-        case ZitiAuthStateFullyAuthenticated:
+        case ZitiAuthStateFullyAuthenticated: {
+            // data is what the authentication produced; the token is what the paths below work with
+            const char *token = zt_credentials_token(data);
+            assert(token);
             if (ztx->awaiting_secondary && ztx->auth_state == ZitiAuthStatePartiallyAuthenticated) {
                 // The auth method refreshed the api session while the context waits for the secondary external login
                 // (the controller does not ask for the token on a refresh). The wait goes on: the app has been asked
                 // for the login already, and the token the controller turned down is all the context has.
                 // The refreshed session token is the one the wait ends with.
                 ZTX_LOG(DEBUG, "api session refreshed while waiting for the secondary external login");
-                cstr_assign(&ztx->session_token, data);
+                cstr_assign(&ztx->session_token, token);
                 state = ztx->auth_state;
                 break;
             }
             if (secondary_token_expired(ztx)) {
                 ZTX_LOG(WARN, "token of the secondary external signer has expired");
-                ztx_wait_for_secondary(ztx, data, ztx->ext_auth2->signer_cfg.id);
+                ztx_wait_for_secondary(ztx, token, ztx->ext_auth2->signer_cfg.id);
                 // the app can answer the event that asks for the login from inside it, which completes the
                 // authentication before this returns
                 state = ztx->auth_state;
@@ -2818,10 +2821,11 @@ void ztx_auth_state_cb(void *ctx, ziti_auth_state state, const void *data) {
                     message = "partially authenticated";
                 }
             } else {
-                ztx_set_fully_authenticated(ztx, data);
+                ztx_set_fully_authenticated(ztx, token);
             }
             success = true;
             break;
+        }
         case ZitiAuthImpossibleToAuthenticate: {
             const ziti_error *err = data;
             ztx_set_impossible_to_authenticate(ztx, err);

@@ -276,7 +276,7 @@ static inline std::string auth_login(ziti_auth_method_t *m, uv_loop_t *loop) {
     m->start(m, [](void *ctx, ziti_auth_state state, const void* data){
         auto rc = static_cast<resp_capture<std::string> *>(ctx);
         if (state == ZitiAuthStateFullyAuthenticated) {
-            rc->resp = (const char*)data;
+            rc->resp = zt_credentials_token((const ziti_credential_t *) data);
         } else if (state == ZitiAuthStateUnauthenticated) {
             rc->set_error((const ziti_error*)data);
         }
