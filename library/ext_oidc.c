@@ -275,6 +275,14 @@ int ext_oidc_client_set_cfg(ext_oidc_client_t *clt, const ziti_jwt_signer *cfg) 
     MODEL_LIST_FOREACH(scope, cfg->scopes) {
         model_list_append(&clt->signer_cfg.scopes, strdup(scope));
     }
+    const char *name;
+    const char *value;
+    MODEL_MAP_FOREACH(name, value, &cfg->authorize_params) {
+        if (value == NULL) {
+            continue;
+        }
+        model_map_set(&clt->signer_cfg.authorize_params, name, strdup(value));
+    }
     return tlsuv_http_set_url(&clt->http, clt->signer_cfg.provider_url);
 }
 
@@ -1070,6 +1078,23 @@ static void ext_start_auth(auth_req *req, const char *ep, int qc, tlsuv_http_pai
     delete_string_buf(buf);
 }
 
+// authorize parameters the signer config must not set: they replace the request or change how the answer
+// is returned. The controller decides which other names are allowed, so a new one needs no SDK change.
+static bool signer_param_blocked(const char *name) {
+    return strcasecmp(name, "request") == 0 ||
+           strcasecmp(name, "request_uri") == 0 ||
+           strcasecmp(name, "response_mode") == 0;
+}
+
+static bool query_has_param(const tlsuv_http_pair *query, int count, const char *name) {
+    for (int i = 0; i < count; i++) {
+        if (query[i].name && strcasecmp(query[i].name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int ext_oidc_client_start(ext_oidc_client_t *clt, ext_oidc_token_cb cb) {
     clt->token_cb = cb;
     if (clt->config == NULL) {
@@ -1121,7 +1146,7 @@ int ext_oidc_client_start(ext_oidc_client_t *clt, ext_oidc_token_cb cb) {
     };
     int base_count = sizeof(base_query) / sizeof(base_query[0]);
     int extra_count = clt->auth_params_count;
-    int total = base_count + extra_count;
+    int total = base_count + extra_count + (int) model_map_size(&clt->signer_cfg.authorize_params);
 
     tlsuv_http_pair *query = calloc(total, sizeof(tlsuv_http_pair));
     memcpy(query, base_query, base_count * sizeof(tlsuv_http_pair));
@@ -1130,6 +1155,19 @@ int ext_oidc_client_start(ext_oidc_client_t *clt, ext_oidc_token_cb cb) {
         if (clt->auth_params[i].name && clt->auth_params[i].value) {
             query[qi++] = clt->auth_params[i];
         }
+    }
+    const char *name;
+    const char *value;
+    MODEL_MAP_FOREACH(name, value, &clt->signer_cfg.authorize_params) {
+        if (signer_param_blocked(name)) {
+            OIDC_LOG(WARN, "ignoring authorize parameter[%s] from signer config: not allowed", name);
+            continue;
+        }
+        if (query_has_param(query, qi, name)) {
+            OIDC_LOG(WARN, "ignoring authorize parameter[%s] from signer config: already set", name);
+            continue;
+        }
+        query[qi++] = (tlsuv_http_pair){ .name = name, .value = value };
     }
 
     ext_start_auth(req, auth_url, qi, query);
