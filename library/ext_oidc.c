@@ -791,7 +791,8 @@ static void ext_start_auth(auth_req *req, const char *ep, int qc, tlsuv_http_pai
     uv_os_sock_t socks[2];
     int err = ext_listen_loopback(socks);
     if (err != 0) {
-        failed_auth_req(req, strerror(err));
+        // a socket error is a WSAGetLastError() code on Windows, which strerror() cannot decode
+        failed_auth_req(req, uv_strerror(uv_translate_sys_error(err)));
         return;
     }
 
