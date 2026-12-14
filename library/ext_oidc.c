@@ -332,6 +332,10 @@ static void internal_config_cb(tlsuv_http_resp_t *r, const char * err, json_obje
         }
     } else {
         OIDC_LOG(ERROR, "OIDC provider configuration failed: %s", err);
+        // drop the placeholder ext_oidc_client_start() set, so the next start configures again instead of
+        // deferring forever to a configuration that will never arrive
+        json_object_put(clt->config);
+        clt->config = NULL;
         if (clt->token_cb) {
             clt->token_cb(clt, EXT_OIDC_CONFIG_FAILED, err);
         }
