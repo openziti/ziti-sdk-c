@@ -85,6 +85,7 @@ add_executable(IntegrationTests
         zl_connect_tests.cpp
         zl_bind_tests.cpp
         zl_bind_helper.c
+        zl_listen_tests.cpp
         e2e_tests.cpp
 )
 target_include_directories(IntegrationTests

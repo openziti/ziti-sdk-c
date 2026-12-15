@@ -589,7 +589,7 @@ static void check_socket(void *arg, future_t *f, uv_loop_t *l) {
     ziti_sock_t *s = model_map_remove_key(&ziti_sockets, &fd, sizeof(fd));
     if (s) {
         ZITI_LOG(VERBOSE, "stale ziti_sock_t[fd=%d]", fd);
-        s->fd = SOCKET_ERROR;
+        zl_socket_forget(s);
     }
     complete_future(f, NULL, 0);
 }
@@ -597,7 +597,8 @@ static void check_socket(void *arg, future_t *f, uv_loop_t *l) {
 ziti_socket_t Ziti_socket(int type) {
     ziti_socket_t fd = socket(AF_INET, type, 0);
     zl_set_error(fd < 0 ? errno : 0);
-    if (fd > 0) {
+    // a forked child leaves ziti_sockets as the parent had it
+    if (fd > 0 && !zl_forked()) {
         future_t *f = schedule_on_loop(check_socket, (void *) (uintptr_t) fd, true);
         await_future(f, NULL);
         destroy_future(f);
@@ -609,6 +610,9 @@ static void close_work(void *arg, future_t *f, uv_loop_t *l) {
     ziti_socket_t fd = (ziti_socket_t) (uintptr_t) arg;
     ZITI_LOG(DEBUG, "closing client fd[%d]", fd);
     ziti_sock_t *s = model_map_remove_key(&ziti_sockets, &fd, sizeof(fd));
+    if (s) {
+        zl_socket_forget(s);
+    }
 #if _WIN32
     closesocket(fd);
 #else
@@ -619,6 +623,11 @@ static void close_work(void *arg, future_t *f, uv_loop_t *l) {
 
 int Ziti_close(ziti_socket_t fd) {
     ziti_sock_t *s = model_map_get_key(&ziti_sockets, &fd, sizeof(fd));
+    if (s && zl_forked()) {
+        // the parent runs the Ziti side and keeps its own copy of the fd
+        ZITI_LOG(DEBUG, "closing forked copy of ziti socket[%d]", fd);
+        return close(fd);
+    }
     if (s) {
         ZITI_LOG(DEBUG, "closing ziti socket[%d]", fd);
         future_t *f = schedule_on_loop(close_work, (void *) (uintptr_t) fd, true);
@@ -1132,6 +1141,13 @@ int Ziti_resolve(const char *host, const char *port, const struct addrinfo *hint
         res->ai_addrlen = sizeof(struct sockaddr_in6);
         *addrlist = res;
         return 0;
+    }
+
+    if (zl_forked()) {
+        // the services are the parent's: let the system resolve it
+        freeaddrinfo(res);
+        zl_set_error(ZITI_INVALID_STATE);
+        return -1;
     }
 
     MODEL_MAP_FOR(it, ziti_contexts) {

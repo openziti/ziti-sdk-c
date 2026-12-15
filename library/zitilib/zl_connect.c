@@ -211,7 +211,17 @@ err_cleanup:
     free(req);
 }
 
+// a forked child has no Ziti connections: the contexts are the parent's
+static int forked_connect(void) {
+    zl_set_error(ZITI_INVALID_STATE);
+    set_errno(ENOTSUP);
+    return -1;
+}
+
 int Ziti_connect_addr(ziti_socket_t socket, const char *host, unsigned int port) {
+    if (zl_forked()) {
+        return forked_connect();
+    }
     if (host == NULL) {
         set_errno(err(EINVAL));
         return -1;
@@ -424,6 +434,9 @@ err_cleanup:
 } while(0)
 
 int Ziti_connect(ziti_socket_t socket, ziti_handle_t zh, const char *service, const char *terminator) {
+    if (zl_forked()) {
+        return forked_connect();
+    }
     if (zh == ZITI_INVALID_HANDLE || service == NULL) {
         set_errno(err(EINVAL));
         return -1;
@@ -591,8 +604,8 @@ err_cleanup:
 }
 
 int Ziti_connect_sockaddr(ziti_socket_t socket, const struct sockaddr *addr, int addrlen) {
-    // let standard connect handle unexpected parameters
-    if (addr == NULL ||
+    // let standard connect handle unexpected parameters, and every address in a forked child
+    if (zl_forked() || addr == NULL ||
         (addr->sa_family == AF_INET && addrlen != sizeof(struct sockaddr_in) ) ||
         (addr->sa_family == AF_INET6 && addrlen != sizeof(struct sockaddr_in6)) ||
         (addr->sa_family != AF_INET && addr->sa_family != AF_INET6)) {
