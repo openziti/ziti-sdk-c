@@ -1019,8 +1019,15 @@ static void oidc_client_set_tokens(oidc_client_t *clt, json_object *tok_json) {
 
     reset_auth_retry(clt);
     clt->server_error_answers = 0;
+
+    // the token goes out as a chain of credentials, borrowed by the callback
+    ziti_credential_t token_cred;
+    memset(&token_cred, 0, sizeof(token_cred));
+    token_cred.type = ZITI_CRED_TYPE_JWT;
+    token_cred.expiration = clt->current.expiration;
+    token_cred.jwt = clt->current; // shallow copy, never dropped: the client keeps owning the token
     if (clt->token_cb) {
-        clt->token_cb(clt, OIDC_TOKEN_OK, cstr_str(&clt->current.encoded));
+        clt->token_cb(clt, OIDC_TOKEN_OK, &token_cred);
     }
 
     json_object *refresh_tok = json_object_object_get(tok_json, "refresh_token");

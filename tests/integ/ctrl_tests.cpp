@@ -206,7 +206,7 @@ void CtrlTest::authenticate() {
         res->called = true;
         res->state = state;
         if (state == ZitiAuthStateFullyAuthenticated) {
-            res->token = (const char*)arg;
+            res->token = zt_credentials_token((const ziti_credential_t *) arg);
         }
     }, &auth_res);
 

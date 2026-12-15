@@ -63,12 +63,15 @@ int ztx_test_oidc_failover(ziti_context ztx) {
     return clt->next_url != NULL;
 }
 
+void ztx_test_reauthenticated(ziti_context ztx);
+
 // the OIDC client got a token (a refresh of it is the same to the context): it reports full authentication, and has the
 // expiration of the token that the context asks it for
 void ztx_test_oidc_token_received(ziti_context ztx) {
     oidc_client_t *clt = container_of(ztx->auth_method, oidc_client_t, api);
     clt->expiration = (struct timeval){.tv_sec = (long) time(NULL) + 3600};
-    ztx_auth_state_cb(ztx, ZitiAuthStateFullyAuthenticated, "fake-token-2");
+    // the payload of full authentication is a chain of credentials, not a token string
+    ztx_test_reauthenticated(ztx);
 }
 
 // the controller client has noticed that its controller was upgraded to HA (or took the capability away): it learns the
@@ -243,7 +246,11 @@ int64_t ztx_test_mfa_code_at(ziti_context ztx) {
 
 // the auth method reports that the (re)authentication is complete, with a new api session token
 void ztx_test_reauthenticated(ziti_context ztx) {
-    ztx_auth_state_cb(ztx, ZitiAuthStateFullyAuthenticated, "fake-token-2");
+    ziti_api_session session = {.id = "fake-session", .token = "fake-token-2"};
+    ziti_credential_t cred;
+    zt_credential_from_legacy(&session, &cred);
+    ztx_auth_state_cb(ztx, ZitiAuthStateFullyAuthenticated, &cred);
+    zt_credential_drop(&cred);
 }
 
 // the TOTP token the posture state keeps for the routers, "" when there is none

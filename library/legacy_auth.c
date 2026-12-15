@@ -293,9 +293,11 @@ static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_obj
         break;
 
     case HTTP_STATUS_OK:
-        if (session_json == NULL || ziti_api_session_ptr_from_json(&session, session_json) != 0 || session == NULL) {
-            // this should never happen but handle it just in case
+        if (session_json == NULL || ziti_api_session_ptr_from_json(&session, session_json) != 0 || session == NULL ||
+            session->id == NULL || session->token == NULL || session->token[0] == '\0') {
+            // this should never happen but handle it just in case: an api session without an id or a token is no use
             AUTH_LOG(ERROR, "failed to parse api session from response");
+            free_ziti_api_session_ptr(session);
             auth->fail_count++;
             delay = auth->session ? refresh_delay(auth, auth->session)
                                   : next_backoff(&auth->fail_count, MAX_BACKOFF, BACKOFF_BASE_DELAY);
@@ -336,7 +338,10 @@ static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_obj
                 }
                 // every refresh is reported, as the OIDC auth method does with its tokens: the context looks at the
                 // api session of the controller each time (it is how the controller asks to extend the identity cert)
-                auth->cb(auth->ctx, ZitiAuthStateFullyAuthenticated, auth->session->token);
+                ziti_credential_t cred;
+                zt_credential_from_legacy(auth->session, &cred);
+                auth->cb(auth->ctx, ZitiAuthStateFullyAuthenticated, &cred);
+                zt_credential_drop(&cred);
             }
             free_ziti_api_session_ptr(old_session);
             delay = refresh_delay(auth, auth->session);

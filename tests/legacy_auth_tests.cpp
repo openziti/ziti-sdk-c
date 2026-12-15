@@ -82,6 +82,10 @@ namespace {
         // the api session it answers with says that the cert of the identity is to be extended
         std::atomic<bool> extension_requested{false};
 
+        // what is wrong with the sessions it issues from now on
+        enum class defect_t { none, empty_token, no_token, no_id };
+        std::atomic<defect_t> defect{defect_t::none};
+
         // the requests whose path ends with `suffix`
         int count(const std::string &suffix) const { return server_.count(suffix); }
 
@@ -121,10 +125,21 @@ namespace {
             return not_found();
         }
 
+        std::string id_and_token(int n) const {
+            std::string id = R"("id":"fake-session-)" + std::to_string(n) + R"(",)";
+            std::string token = R"("token":"fake-token-)" + std::to_string(n) + R"(",)";
+            switch (defect.load()) {
+                case defect_t::empty_token: token = R"("token":"",)"; break;
+                case defect_t::no_token: token.clear(); break;
+                case defect_t::no_id: id.clear(); break;
+                case defect_t::none: break;
+            }
+            return id + token;
+        }
+
         std::string session_body(int n, int64_t clock_offset, int64_t expires_in, bool extension) const {
             time_t ctrl_now = time(nullptr) + (time_t) clock_offset;
-            return R"({"data":{"id":"fake-session-)" + std::to_string(n) + R"(","token":"fake-token-)" +
-                   std::to_string(n) + R"(","identityId":"fake-id",)" +
+            return R"({"data":{)" + id_and_token(n) + R"("identityId":"fake-id",)" +
                    (extension ? R"("isCertExtendable":true,"isCertExtendRequested":true,"authenticatorId":"fake-auth",)"
                               : "") +
                    R"("expiresAt":")" + iso8601(ctrl_now + (time_t) expires_in) + R"(",)" +
@@ -253,6 +268,64 @@ TEST_CASE("legacy-auth-controller-issues-expired-session", "[legacy-auth][GH-116
 
     CHECK(ctrl.authenticate_count.load() == 1);
     CHECK(run.auth_failed == 1);
+}
+
+// the controller issues a session the context cannot use, one without an id or a token: it is dropped, the login does
+// not complete, and the next attempt backs off. The backoff is random from 0 s (a second attempt can come within the
+// run), so the count only rules out a loop
+TEST_CASE("legacy-auth-controller-issues-session-without-id-or-token", "[legacy-auth]") {
+    using defect_t = FakeLegacyController::defect_t;
+    FakeLegacyController ctrl(0, 1800);
+    SECTION("empty token") { ctrl.defect = defect_t::empty_token; }
+    SECTION("no token") { ctrl.defect = defect_t::no_token; }
+    SECTION("no id") { ctrl.defect = defect_t::no_id; }
+
+    auto run = run_context(ctrl.url(), 3000);
+
+    CHECK(ctrl.authenticate_count.load() >= 1);
+    CHECK(ctrl.authenticate_count.load() <= 3);
+    CHECK(run.fully_authenticated == 0);
+}
+
+// a refresh that gets such a session drops it too: the context carries on with the session it has
+TEST_CASE("legacy-auth-refresh-to-a-session-without-id-or-token-keeps-the-session", "[legacy-auth]") {
+    using defect_t = FakeLegacyController::defect_t;
+    FakeLegacyController ctrl(0, 1800);
+    ctrl.serve_api_session = true;
+    defect_t defect = defect_t::none;
+    SECTION("empty token") { defect = defect_t::empty_token; }
+    SECTION("no token") { defect = defect_t::no_token; }
+    SECTION("no id") { defect = defect_t::no_id; }
+
+    bool refreshed = false;
+    uint64_t refreshed_at = 0;
+    int refreshes_before = 0;
+    std::string token_after;
+    auto run = run_context(ctrl.url(), 5000, [&](const context_run &run) {
+        uint64_t now = uv_now(test_loop());
+        if (!refreshed) {
+            if (run.fully_authenticated > 0 && ctrl.count("/current-api-session") >= 1) {
+                ctrl.defect = defect;
+                refreshes_before = ctrl.count("/current-api-session");
+                ziti_force_api_session_refresh(run.ztx);
+                refreshed = true;
+                refreshed_at = now;
+            }
+            return false;
+        }
+        if (now - refreshed_at < 1000) {
+            return false;
+        }
+        const char *token = ziti_get_api_session_token(run.ztx);
+        token_after = token ? token : "";
+        return true;
+    });
+
+    REQUIRE(refreshed);
+    CHECK(ctrl.count("/current-api-session") > refreshes_before);
+    CHECK(token_after == "fake-token-1");
+    CHECK(ctrl.authenticate_count.load() == 1);
+    CHECK(run.auth_failed == 0);
 }
 
 // A code that the controller does not take (a wrong one, or a controller that cannot answer) is reported to the caller,

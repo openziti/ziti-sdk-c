@@ -40,6 +40,9 @@ enum oidc_status {
 
 typedef struct oidc_client_s oidc_client_t;
 typedef void (*oidc_config_cb)(oidc_client_t *, int, const char *);
+// data for OIDC_TOKEN_OK is a `const ziti_credential_t *`, the head of a chain: the access token (ZITI_CRED_TYPE_JWT),
+// which zt_credentials_token() reads. the chain is the client's for the duration of the call: copy what you keep.
+// data for OIDC_TOKEN_FAILED is the reason string, or NULL.
 typedef void (*oidc_token_cb)(oidc_client_t *, enum oidc_status, const void *data);
 typedef void (*oidc_close_cb)(oidc_client_t *);
 
