@@ -600,21 +600,74 @@ static void on_ziti_client(ziti_connection server, ziti_connection client, int s
     peer_start(server_sock, client, clt_ctx);
 }
 
-// the socket listens on a port of the loopback, where the library connects to it for every client
-static int bind_loopback(ziti_sock_t *zs) {
+static uint16_t *addr_port(struct sockaddr_storage *addr) {
+    switch (addr->ss_family) {
+    case AF_INET: return &((struct sockaddr_in *) addr)->sin_port;
+    case AF_INET6: return &((struct sockaddr_in6 *) addr)->sin6_port;
+    default: return NULL;
+    }
+}
+
+static bool addr_is_loopback(const struct sockaddr_storage *addr) {
+    if (addr->ss_family == AF_INET) {
+        return (ntohl(((const struct sockaddr_in *) addr)->sin_addr.s_addr) >> 24) == 127;
+    }
+    if (addr->ss_family == AF_INET6) {
+        const struct in6_addr *in6 = &((const struct sockaddr_in6 *) addr)->sin6_addr;
+        return IN6_IS_ADDR_LOOPBACK(in6) || (IN6_IS_ADDR_V4MAPPED(in6) && in6->s6_addr[12] == 127);
+    }
+    return false;
+}
+
+static bool addr_is_any(const struct sockaddr_storage *addr) {
+    if (addr->ss_family == AF_INET) {
+        return ((const struct sockaddr_in *) addr)->sin_addr.s_addr == htonl(INADDR_ANY);
+    }
+    if (addr->ss_family == AF_INET6) {
+        return IN6_IS_ADDR_UNSPECIFIED(&((const struct sockaddr_in6 *) addr)->sin6_addr);
+    }
+    return false;
+}
+
+// The socket listens on a port of the loopback, where the library connects to it for every client. A socket the
+// application bound already keeps its address: on the loopback that is all the same; anywhere else it listens for more
+// than the library, which is an error of the application, logged, and the library connects to it there (through the
+// loopback, for the wildcard address).
+static int set_listen_addr(ziti_sock_t *zs) {
     struct sockaddr_storage addr;
-    socklen_t len;
-    int rc = loopback_addr(zl_socket_af(zs->fd), &addr, &len);
-    if (rc != 0) {
-        return rc;
+    socklen_t len = sizeof(addr);
+    uint16_t *port = NULL;
+    // an unbound socket: port 0, or an error (Windows)
+    if (getsockname(zs->fd, (struct sockaddr *) &addr, &len) == 0) {
+        port = addr_port(&addr);
     }
-    if (bind(zs->fd, (struct sockaddr *) &addr, len) != 0) {
-        return sock_error();
+
+    if (port == NULL || *port == 0) {
+        int rc = loopback_addr(zl_socket_af(zs->fd), &addr, &len);
+        if (rc != 0) {
+            return rc;
+        }
+        if (bind(zs->fd, (struct sockaddr *) &addr, len) != 0) {
+            return sock_error();
+        }
+        len = sizeof(addr);
+        if (getsockname(zs->fd, (struct sockaddr *) &addr, &len) != 0) {
+            return sock_error();
+        }
+    } else if (!addr_is_loopback(&addr)) {
+        char ip[INET6_ADDRSTRLEN] = "";
+        const void *a = addr.ss_family == AF_INET ? (const void *) &((struct sockaddr_in *) &addr)->sin_addr
+                                                  : (const void *) &((struct sockaddr_in6 *) &addr)->sin6_addr;
+        uv_inet_ntop(addr.ss_family, a, ip, sizeof(ip));
+        ZITI_LOG(ERROR, "fd[%d] was bound to %s port %d before Ziti_bind: it listens there, open to more than Ziti clients",
+                 zs->fd, ip, ntohs(*port));
+        if (addr_is_any(&addr)) {
+            uint16_t p = *port;
+            loopback_addr(addr.ss_family, &addr, &len);
+            *addr_port(&addr) = p;
+        }
     }
-    len = sizeof(zs->listen_addr);
-    if (getsockname(zs->fd, (struct sockaddr *) &zs->listen_addr, &len) != 0) {
-        return sock_error();
-    }
+    zs->listen_addr = addr;
     return 0;
 }
 
@@ -622,7 +675,7 @@ static void on_ziti_bind(ziti_connection server, int status) {
     ziti_sock_t *zs = ziti_conn_data(server);
 
     if (status == ZITI_OK) {
-        int rc = bind_loopback(zs);
+        int rc = set_listen_addr(zs);
         if (rc != 0) {
             ZITI_LOG(WARN, "fd[%d] cannot listen on the loopback: %d/%s", zs->fd, rc, strerror(rc));
             status = rc;

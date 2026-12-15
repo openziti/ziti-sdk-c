@@ -130,7 +130,7 @@ typedef struct ziti_sock_s {
     bool bound;             // bound to a service: owned by ziti_sockets (an accepted socket is owned by its bridge)
     bool server;            // listening
     int error;              // the server connection failed with it
-    struct sockaddr_storage listen_addr; // the port of the loopback the socket listens on
+    struct sockaddr_storage listen_addr; // where the library connects to the socket (a port of the loopback)
 } ziti_sock_t;
 
 extern model_map ziti_contexts;

@@ -355,6 +355,8 @@ int Ziti_connect_sockaddr(ziti_socket_t socket, const struct sockaddr *addr, int
  *
  * The socket is bound to a port of the loopback (127.0.0.1, or ::1 for an IPv6 socket): after [Ziti_listen()] it is a
  * real listening socket, where the library connects for every client of the service.
+ * A socket the application bound before keeps its address. Bind it to the loopback, or not at all: on any other address
+ * it listens for more than Ziti clients, which is logged as an error.
  *
  * @param socket socket handle created with [Ziti_socket()]
  * @param ztx Ziti context

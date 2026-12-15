@@ -235,6 +235,75 @@ ziti_socket_t first_client(ziti_socket_t server, ziti_handle_t client_ztx, const
 }
 } // namespace
 
+namespace {
+sockaddr_storage local_addr(ziti_socket_t s) {
+    sockaddr_storage addr{};
+    socklen_t len = sizeof(addr);
+    REQUIRE(getsockname(s, (sockaddr *) &addr, &len) == 0);
+    return addr;
+}
+
+bool same_addr(const sockaddr_storage &a, const sockaddr_storage &b) {
+    if (a.ss_family != b.ss_family) return false;
+    if (a.ss_family == AF_INET) {
+        auto a4 = (const sockaddr_in *) &a, b4 = (const sockaddr_in *) &b;
+        return a4->sin_port == b4->sin_port && a4->sin_addr.s_addr == b4->sin_addr.s_addr;
+    }
+    auto a6 = (const sockaddr_in6 *) &a, b6 = (const sockaddr_in6 *) &b;
+    return a6->sin6_port == b6->sin6_port && memcmp(&a6->sin6_addr, &b6->sin6_addr, sizeof(a6->sin6_addr)) == 0;
+}
+} // namespace
+
+// A socket the application bound before Ziti_bind keeps its address: on the loopback that is all the same, on the
+// wildcard address it listens for more than the library (an error is logged), and the library reaches it through the
+// loopback.
+TEST_CASE_METHOD(ZitilibTestCase, "zitilib: a socket bound before Ziti_bind keeps its address", "[zl-listen]") {
+    auto srv = checkENV("test_service");
+    auto server_ztx = loadContext(checkENV("test_server"));
+    auto client_ztx = loadContext(checkENV("test_client"));
+    auto af = GENERATE(AF_INET, AF_INET6);
+    auto wildcard = GENERATE(false, true);
+    INFO("address family: " << (af == AF_INET ? "IPv4" : "IPv6") << ", bound to " << (wildcard ? "any" : "loopback"));
+
+    ziti_socket_t server = server_socket(af);
+    DEFER {
+        Ziti_close(server);
+    };
+    sockaddr_storage addr{};
+    socklen_t len;
+    if (af == AF_INET) {
+        auto in4 = (sockaddr_in *) &addr;
+        in4->sin_family = AF_INET;
+        in4->sin_addr.s_addr = htonl(wildcard ? INADDR_ANY : INADDR_LOOPBACK);
+        len = sizeof(*in4);
+    } else {
+        auto in6 = (sockaddr_in6 *) &addr;
+        in6->sin6_family = AF_INET6;
+        in6->sin6_addr = wildcard ? in6addr_any : in6addr_loopback;
+        len = sizeof(*in6);
+    }
+    REQUIRE(bind(server, (sockaddr *) &addr, len) == 0);
+    auto bound = local_addr(server);
+
+    int rc = Ziti_bind(server, server_ztx, srv, nullptr);
+    INFO("Ziti_bind: " << rc << " errno " << errno);
+    REQUIRE(rc == 0);
+    REQUIRE(Ziti_listen(server, 5) == 0);
+    CHECK(same_addr(local_addr(server), bound));
+
+    ziti_socket_t clt = first_client(server, client_ztx, srv);
+    DEFER {
+        close(clt);
+    };
+    char caller[128]{};
+    ziti_socket_t accepted = Ziti_accept(server, caller, sizeof(caller));
+    REQUIRE(accepted != INVALID_ZITI_SOCKET);
+    DEFER {
+        Ziti_close(accepted);
+    };
+    check_transfer(clt, accepted, "hello to a socket bound before");
+}
+
 // Each family on a service of its own: a bind left by another case could take a dial.
 TEST_CASE_METHOD(ZlAcceptTestCase, "zitilib: ziti clients come through accept() and Ziti_accept", "[zl-accept]") {
     accept_clients(AF_INET);
