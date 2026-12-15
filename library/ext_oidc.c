@@ -101,7 +101,7 @@ static uint64_t ext_oidc_refresh_delay(ext_oidc_client_t *clt);
 
 struct ext_link_req {
     uv_work_t wr;
-    uv_os_sock_t sock;
+    uv_os_sock_t socks[2]; // the listeners on the IPv6 and the IPv4 loopback, INVALID_SOCK for a family the host lacks
     uv_os_sock_t clt_sock;
     struct auth_req *req;
     char *code;
@@ -570,12 +570,18 @@ static void ext_accept(uv_work_t *wr) {
 
     int rc = 0;
     uint64_t timeout = OIDC_ACCEPT_TIMEOUT;
-    struct pollfd pfd = {
-        .fd = elr->sock,
-        .events = POLLIN,
-    };
+    struct pollfd pfd[2];
+    int npfd = 0;
+    for (int i = 0; i < 2; i++) {
+        if (elr->socks[i] != INVALID_SOCK) {
+            pfd[npfd].fd = elr->socks[i];
+            pfd[npfd].events = POLLIN;
+            pfd[npfd].revents = 0;
+            npfd++;
+        }
+    }
     while(timeout > 0) {
-        rc = poll(&pfd, 1, 1000);
+        rc = poll(pfd, npfd, 1000);
         if (elr->err == ECANCELED) {
             return;
         }
@@ -598,16 +604,25 @@ static void ext_accept(uv_work_t *wr) {
         return;
     }
 
-    uv_os_sock_t clt = accept(elr->sock, NULL, NULL);
+    uv_os_sock_t ready = pfd[0].fd;
+    for (int i = 0; i < npfd; i++) {
+        if (pfd[i].revents != 0) {
+            ready = pfd[i].fd;
+            break;
+        }
+    }
+    uv_os_sock_t clt = accept(ready, NULL, NULL);
     if (clt < 0) {
         elr->err = sock_error;
         ZITI_LOG(WARN, "failed to accept callback connection: %d/%s", elr->err, strerror(elr->err));
         return;
     }
 
-    pfd.fd = clt;
-    pfd.events = POLLIN;
-    rc = poll(&pfd, 1, OIDC_REQ_TIMEOUT * 1000);
+    struct pollfd cpfd = {
+        .fd = clt,
+        .events = POLLIN,
+    };
+    rc = poll(&cpfd, 1, OIDC_REQ_TIMEOUT * 1000);
     if (rc <= 0) {
         elr->err = rc == 0 ? ETIMEDOUT : sock_error;
         close_socket(clt);
@@ -669,8 +684,10 @@ static void ext_accept(uv_work_t *wr) {
 
 static void ext_done(uv_work_t *wr, int status) {
     struct ext_link_req *elr = (struct ext_link_req *) wr;
-    if (elr->sock != -1) {
-        close_socket(elr->sock);
+    for (int i = 0; i < 2; i++) {
+        if (elr->socks[i] != INVALID_SOCK) {
+            close_socket(elr->socks[i]);
+        }
     }
 
     if (elr->err) {
@@ -696,38 +713,104 @@ static void ext_done(uv_work_t *wr, int status) {
     free(elr);
 }
 
-static void ext_start_auth(auth_req *req, const char *ep, int qc, tlsuv_http_pair q[]) {
-    uv_loop_t *loop = req->clt->timer->loop;
-    struct sockaddr_in6 addr = {
-            .sin6_family = AF_INET6,
-            .sin6_addr = IN6ADDR_LOOPBACK_INIT,
-            .sin6_port = htons(auth_cb_port),
-    };
-    int sock = socket(AF_INET6, SOCK_STREAM, 0);
-    int off = 0;
+// listens on `sa`, a loopback address with the callback port
+static uv_os_sock_t ext_listen(const struct sockaddr *sa, size_t len, int *err) {
+    uv_os_sock_t sock = socket(sa->sa_family, SOCK_STREAM, 0);
+    if (sock == INVALID_SOCK) {
+        *err = sock_error;
+        return INVALID_SOCK;
+    }
+
     int on = 1;
     setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, (void *) &on, sizeof(on));
 #if defined(SO_REUSEPORT)
     setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
 #endif
-#if defined(IPV6_V6ONLY)
-    setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (void *) &off, sizeof(off));
-#endif
-    if (bind(sock, (const struct sockaddr *) &addr, sizeof(addr)) || listen(sock, 1)) {
-        failed_auth_req(req, strerror(errno));
+    if (bind(sock, sa, (int) len) || listen(sock, 1)) {
+        *err = sock_error;
         close_socket(sock);
-        return;
+        return INVALID_SOCK;
     }
     set_blocking(sock);
 
+    char name[INET6_ADDRSTRLEN];
+    if (uv_ip_name(sa, name, sizeof(name)) == 0) {
+        ZITI_LOG(DEBUG, "login callback listening on %s port %d", name, auth_cb_port);
+    }
+    return sock;
+}
+
+// the host has no such address, or no sockets of its family at all
+static bool family_missing(int err) {
+#if _WIN32
+    return err == WSAEAFNOSUPPORT || err == WSAEPROTONOSUPPORT || err == WSAEADDRNOTAVAIL;
+#else
+    return err == EAFNOSUPPORT || err == EPROTONOSUPPORT || err == EADDRNOTAVAIL;
+#endif
+}
+
+// The callback url names `localhost`, which a browser may take for either loopback address, whatever the host maps
+// it to: there is a listener on both. Only a family the host lacks is left out. Any other failure (the port is taken)
+// fails the login, since the browser could hand the code to whoever holds that port.
+static int ext_listen_loopback(uv_os_sock_t socks[2]) {
+    struct sockaddr_in6 v6 = {
+            .sin6_family = AF_INET6,
+            .sin6_addr = IN6ADDR_LOOPBACK_INIT,
+            .sin6_port = htons(auth_cb_port),
+    };
+    struct sockaddr_in v4 = {
+            .sin_family = AF_INET,
+            .sin_port = htons(auth_cb_port),
+    };
+    v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    int err6 = 0;
+    int err4 = 0;
+    socks[0] = ext_listen((const struct sockaddr *) &v6, sizeof(v6), &err6);
+    socks[1] = ext_listen((const struct sockaddr *) &v4, sizeof(v4), &err4);
+
+    int err = 0;
+    if (socks[0] == INVALID_SOCK && !family_missing(err6)) {
+        err = err6;
+    } else if (socks[1] == INVALID_SOCK && !family_missing(err4)) {
+        err = err4;
+    } else if (socks[0] == INVALID_SOCK && socks[1] == INVALID_SOCK) {
+        err = err4;
+    }
+
+    if (err != 0) {
+        for (int i = 0; i < 2; i++) {
+            if (socks[i] != INVALID_SOCK) {
+                close_socket(socks[i]);
+                socks[i] = INVALID_SOCK;
+            }
+        }
+    }
+    return err;
+}
+
+static void ext_start_auth(auth_req *req, const char *ep, int qc, tlsuv_http_pair q[]) {
+    uv_loop_t *loop = req->clt->timer->loop;
+    uv_os_sock_t socks[2];
+    int err = ext_listen_loopback(socks);
+    if (err != 0) {
+        // a socket error is a WSAGetLastError() code on Windows, which strerror() cannot decode
+        failed_auth_req(req, uv_strerror(uv_translate_sys_error(err)));
+        return;
+    }
+
     struct ext_link_req *elr = calloc(1, sizeof(*elr));
-    elr->sock = sock;
+    memcpy(elr->socks, socks, sizeof(socks));
     elr->clt_sock = INVALID_SOCK;
     elr->req = req;
     int rc = uv_queue_work(loop, &elr->wr, ext_accept, ext_done);
     if (rc != 0) {
         free(elr);
-        close_socket(sock);
+        for (int i = 0; i < 2; i++) {
+            if (socks[i] != INVALID_SOCK) {
+                close_socket(socks[i]);
+            }
+        }
         failed_auth_req(req, uv_strerror(rc));
         return;
     }
