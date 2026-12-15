@@ -50,7 +50,8 @@ static void process_on_loop(uv_async_t *async);
 static void looper(void *arg);
 
 #if !defined(_WIN32)
-static bool forked;
+static bool forked;     // the parent's loop thread did not come along
+static bool in_child;   // a child of the process that initialized the library
 
 static void no_work(uv_work_t *req) {
     (void) req;
@@ -61,6 +62,9 @@ static void no_work(uv_work_t *req) {
 // before that handler runs, so it joins threads that exist. Fixed in libuv after 1.53.0 (libuv#5438), where this only
 // starts a threadpool that is not needed.
 static void child_threadpool(void) {
+    if (!in_child) {
+        return;
+    }
     uv_loop_t l;
     uv_work_t req;
     if (uv_loop_init(&l) != 0) {
@@ -72,10 +76,11 @@ static void child_threadpool(void) {
     uv_loop_close(&l);
 }
 
+// only plain stores here: until exec, a forked child may call only async-signal-safe functions (atexit() is not)
 static void child_init(void) {
+    in_child = true;
     // after Ziti_lib_shutdown() there is no loop to miss: the child can start the library of its own
     forked = daemon_thread != INVALID_THREAD;
-    atexit(child_threadpool);
 }
 #endif
 
@@ -90,6 +95,7 @@ bool zl_forked(void) {
 static void internal_init() {
 #if !defined(_WIN32)
     pthread_atfork(NULL, NULL, child_init);
+    atexit(child_threadpool);
 #endif
     uv_key_create(&err_key);
     uv_mutex_init(&q_mut);
