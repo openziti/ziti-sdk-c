@@ -144,6 +144,14 @@ def test_zitilib_accept_ipv6(client_identity, server_identity, test_service, tmp
     run_catch_test(env, tmp_path, "zl-accept-ipv6")
 
 
+def test_zitilib_accept_backlog(client_identity, server_identity, test_service, tmp_path):
+    env = dict()
+    env['test_server']=server_identity['path']
+    env['test_client']=client_identity['path']
+    env['test_service']=test_service['name']
+    run_catch_test(env, tmp_path, "zl-backlog")
+
+
 @pytest.mark.skipif(sys.platform == 'win32', reason='no fork() on Windows')
 def test_zitilib_fork(client_identity, server_identity, test_service, tmp_path):
     env = dict()

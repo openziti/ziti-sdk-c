@@ -371,7 +371,9 @@ int Ziti_bind(ziti_socket_t socket, ziti_handle_t ztx, const char *service, cons
  * @brief marks the [socket] as a socket able to accept incoming connections
  *
  * The socket listens like any other: poll()/select() report a client as readable, and the accept() of the system takes
- * it as well as [Ziti_accept()] does. Clients that arrive before the socket listens are turned down.
+ * it as well as [Ziti_accept()] does. Clients that arrive before the socket listens are turned down, and so is a client
+ * the backlog has no room for: at once where the system refuses the connection (macOS), after 5 seconds where it lets
+ * the connection wait (Linux).
  *
  * @param socket a file descriptor created with [Ziti_socket()] and bound to a service with [Ziti_bind] or [Ziti_bind_addr]
  * @param backlog maximum size of the queue of pending connections.

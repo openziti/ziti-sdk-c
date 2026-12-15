@@ -27,8 +27,10 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #include <WinSock2.h>
@@ -302,6 +304,55 @@ TEST_CASE_METHOD(ZitilibTestCase, "zitilib: a socket bound before Ziti_bind keep
         Ziti_close(accepted);
     };
     check_transfer(clt, accepted, "hello to a socket bound before");
+}
+
+// A client the socket cannot take at once (its backlog is full) waits for the application to accept. On a service of
+// its own: a bind left by another case could take a dial.
+TEST_CASE_METHOD(ZitilibTestCase, "zitilib: clients wait while the backlog is full", "[zl-backlog]") {
+#if !defined(__linux__)
+    SKIP("only Linux lets a connection wait for room in the backlog (macOS resets it at once)");
+#endif
+    auto srv = checkENV("test_service");
+    auto server_ztx = loadContext(checkENV("test_server"));
+    auto client_ztx = loadContext(checkENV("test_client"));
+
+    ziti_socket_t server = Ziti_socket(SOCK_STREAM);
+    REQUIRE(server != INVALID_ZITI_SOCKET);
+    DEFER {
+        Ziti_close(server);
+    };
+    REQUIRE(Ziti_bind(server, server_ztx, srv, nullptr) == 0);
+    REQUIRE(Ziti_listen(server, 1) == 0);
+
+    // the first client tells the bind works, and stays in the backlog
+    std::vector<ziti_socket_t> clients{first_client(server, client_ztx, srv)};
+    DEFER {
+        for (auto c: clients) close(c);
+    };
+    for (int i = 1; i < 4; i++) {
+        clients.push_back(dial(client_ztx, srv));
+    }
+    for (size_t i = 0; i < clients.size(); i++) {
+        std::string msg = "client " + std::to_string(i);
+        REQUIRE(send(clients[i], msg.data(), (int) msg.size(), 0) == (int) msg.size());
+    }
+    // the application is busy for a while: the backlog stays full
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    std::set<std::string> got;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (got.size() < clients.size() && !past(deadline)) {
+        if (!readable(server, 1000)) continue;
+        ziti_socket_t accepted = Ziti_accept(server, nullptr, 0);
+        REQUIRE(accepted != INVALID_ZITI_SOCKET);
+        char buf[64];
+        bool data = readable(accepted, 10000);
+        auto n = data ? recv(accepted, buf, sizeof(buf), 0) : -1;
+        Ziti_close(accepted);
+        REQUIRE(n > 0);
+        got.insert(std::string(buf, n));
+    }
+    CHECK(got.size() == clients.size());
 }
 
 // Each family on a service of its own: a bind left by another case could take a dial.

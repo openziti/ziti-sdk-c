@@ -127,7 +127,7 @@ typedef struct ziti_sock_s {
     ziti_connection conn;   // the server connection, NULL once it failed
 
     cstr service;
-    bool bound;             // bound to a service: owned by ziti_sockets (an accepted socket is owned by its bridge)
+    bool bound;             // bound to a service: owned by ziti_sockets (an accepted socket is owned by its peer)
     bool server;            // listening
     int error;              // the server connection failed with it
     struct sockaddr_storage listen_addr; // where the library connects to the socket (a port of the loopback)
@@ -137,6 +137,9 @@ extern model_map ziti_contexts;
 
 // ends the pending enrollment, if any: the library is shutting down (runs on the loop thread)
 void zl_enroll_shutdown(void);
+
+// drops the clients of bound sockets that are not accepted yet: the library is shutting down (runs on the loop thread)
+void zl_bind_shutdown(void);
 
 extern model_map ziti_sockets;
 

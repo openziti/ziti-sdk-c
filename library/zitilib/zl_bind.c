@@ -25,16 +25,12 @@
 
 #include "utils.h"
 
-// how long (ms) the loop waits for the socket to take a connection of the library: a loopback connection completes at
-// once, unless the backlog of the socket is full
-#define PEER_CONNECT_WAIT 10
+#include <tlsuv/queue.h>
 
-#if _WIN32
-#define connect_in_progress(e) ((e) == WSAEWOULDBLOCK || (e) == WSAEINPROGRESS)
-#else
-#include <fcntl.h>
-#define connect_in_progress(e) ((e) == EINPROGRESS)
-#endif
+// How long (ms) a connection of the library waits for the socket to take it: a loopback connection completes at once,
+// unless the backlog of the socket is full. The router waits as long for the client to be accepted, and gives up on the
+// circuit after that without a word to the SDK; the system's own connect timeout is much longer (minutes on Linux).
+#define PEER_CONNECT_TIMEOUT 5000
 
 // the address of the library's end of a connection to a listening socket
 struct peer_key {
@@ -52,6 +48,11 @@ struct zl_peer_s {
     ziti_connection conn;    // the client, until it is bridged
     uv_tcp_t tcp;            // the library's end
     ziti_sock_t *accepted;   // the socket Ziti_accept gave the application, freed with the peer
+
+    uv_connect_t connect_req;
+    uv_timer_t *timer;       // bounds the connect: NULL once it is over
+    bool connecting;         // in `connecting_peers`
+    LIST_ENTRY(zl_peer_s) _connecting;
 };
 
 struct accept_req_s {
@@ -75,6 +76,10 @@ struct bind_req_s {
 
 // the library's ends of connections to listening sockets, by address (loop thread only)
 static model_map peers;
+
+// the peers whose connection to the socket is not complete: their client is not accepted yet, so nothing would tell
+// if its context went away (loop thread only)
+static LIST_HEAD(connecting_list, zl_peer_s) connecting_peers;
 
 static void do_ziti_bind(struct bind_req_s *req, future_t *f, uv_loop_t *l);
 static void bind_req_drop(struct bind_req_s *req);
@@ -359,9 +364,22 @@ static void peer_unregister(struct zl_peer_s *p) {
     }
 }
 
+// the connection to the socket is over, whichever way: the timer goes
+static void peer_connect_over(struct zl_peer_s *p) {
+    if (p->connecting) {
+        LIST_REMOVE(p, _connecting);
+        p->connecting = false;
+    }
+    if (p->timer) {
+        uv_close((uv_handle_t *) p->timer, (uv_close_cb) free);
+        p->timer = NULL;
+    }
+}
+
 // the client does not make it to the application: close what there is of it
 static void peer_fail(struct zl_peer_s *p, const char *what, int err) {
     ZITI_LOG(WARN, "fd[%d] client[%s]: %s failed: %d", p->server, cstr_str(&p->caller_id), what, err);
+    peer_connect_over(p);
     peer_unregister(p);
     if (p->conn) {
         ziti_conn_set_data(p->conn, NULL);
@@ -402,84 +420,47 @@ static void on_peer_accepted(ziti_connection conn, int status) {
     p->conn = NULL;
 }
 
-static socklen_t addr_len(const struct sockaddr_storage *addr) {
-    return addr->ss_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+// the socket took the connection: accept the client, whose end is now in place
+static void on_peer_connected(uv_connect_t *req, int status) {
+    struct zl_peer_s *p = req->data;
+    if (status == UV_ECANCELED) {
+        // peer_fail closed the handle
+        return;
+    }
+
+    peer_connect_over(p);
+    if (status != 0) {
+        peer_fail(p, "connect", status);
+        return;
+    }
+
+    int rc = ziti_accept(p->conn, on_peer_accepted, NULL);
+    if (rc != ZITI_OK) {
+        peer_fail(p, "ziti accept", rc);
+    }
 }
 
-static int set_non_blocking(ziti_socket_t s) {
-#if _WIN32
-    u_long opt = 1;
-    return ioctlsocket(s, FIONBIO, &opt) == 0 ? 0 : sock_error();
-#else
-    int flags = fcntl(s, F_GETFL);
-    return flags != -1 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0 ? 0 : errno;
-#endif
+static void on_peer_connect_timeout(uv_timer_t *t) {
+    struct zl_peer_s *p = t->data;
+    peer_fail(p, "connect", UV_ETIMEDOUT);
 }
 
-// Connect the library's end to the listening socket, on a port of its own from the start, which Ziti_accept knows it
-// by. This is done here, on the loop, without waiting for a callback: the client is not accepted yet, and nothing
-// would tell if it went away in the meantime.
-static int peer_connect(ziti_sock_t *zs, struct zl_peer_s *p, ziti_socket_t *sock) {
+// The library's end is bound to a port of its own before it connects, so Ziti_accept knows it by its address.
+static int peer_bind(struct zl_peer_s *p, int af) {
     struct sockaddr_storage local;
     socklen_t len;
-    int rc = loopback_addr(zs->listen_addr.ss_family, &local, &len);
+    int rc = loopback_addr(af, &local, &len);
     if (rc != 0) {
         return rc;
     }
-
-    ziti_socket_t s = socket(local.ss_family, SOCK_STREAM, 0);
-    if (s == SOCKET_ERROR) {
-        return sock_error();
+    if ((rc = uv_tcp_bind(&p->tcp, (struct sockaddr *) &local, 0)) != 0) {
+        return rc;
     }
-
-    if (bind(s, (struct sockaddr *) &local, len) != 0) {
-        rc = sock_error();
-        goto done;
+    int namelen = sizeof(local);
+    if ((rc = uv_tcp_getsockname(&p->tcp, (struct sockaddr *) &local, &namelen)) != 0) {
+        return rc;
     }
-    len = sizeof(local);
-    if (getsockname(s, (struct sockaddr *) &local, &len) != 0) {
-        rc = sock_error();
-        goto done;
-    }
-    if (!peer_key_init(&p->key, (struct sockaddr *) &local)) {
-        rc = EAFNOSUPPORT;
-        goto done;
-    }
-    if ((rc = set_non_blocking(s)) != 0) {
-        goto done;
-    }
-
-    if (connect(s, (struct sockaddr *) &zs->listen_addr, addr_len(&zs->listen_addr)) != 0) {
-        rc = sock_error();
-        if (!connect_in_progress(rc)) {
-            goto done;
-        }
-
-        // the loopback takes it at once, unless the backlog of the socket is full
-        struct pollfd pfd = {
-            .fd = s,
-            .events = POLLOUT,
-        };
-        if (poll(&pfd, 1, PEER_CONNECT_WAIT) != 1) {
-            rc = err(ETIMEDOUT);
-            goto done;
-        }
-        int so_err = 0;
-        socklen_t so_len = sizeof(so_err);
-        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *) &so_err, &so_len) != 0) {
-            rc = sock_error();
-        } else {
-            rc = so_err;
-        }
-    }
-
-done:
-    if (rc != 0) {
-        close(s);
-    } else {
-        *sock = s;
-    }
-    return rc;
+    return peer_key_init(&p->key, (struct sockaddr *) &local) ? 0 : UV_EAFNOSUPPORT;
 }
 
 // connect to the listening socket for the client, accept the client once the socket took the connection
@@ -491,14 +472,7 @@ static void peer_start(ziti_sock_t *zs, ziti_connection client, const ziti_clien
     ZITI_LOG(DEBUG, "incoming client[%s] for service[%s]/fd[%d]", cstr_str(&p->caller_id), cstr_str(&zs->service),
              zs->fd);
 
-    ziti_socket_t s = SOCKET_ERROR;
-    int rc = peer_connect(zs, p, &s);
-    if (rc == 0) {
-        rc = uv_tcp_init(zs->loop, &p->tcp);
-        if (rc != 0) {
-            close(s);
-        }
-    }
+    int rc = uv_tcp_init(zs->loop, &p->tcp);
     if (rc != 0) {
         ZITI_LOG(WARN, "fd[%d] client[%s]: cannot connect to the socket: %d", zs->fd, cstr_str(&p->caller_id), rc);
         ziti_close(client, NULL);
@@ -509,19 +483,33 @@ static void peer_start(ziti_sock_t *zs, ziti_connection client, const ziti_clien
     p->tcp.data = p;
     ziti_conn_set_data(client, p);
 
-    rc = uv_tcp_open(&p->tcp, s);
-    if (rc != 0) {
-        close(s);
+    if ((rc = peer_bind(p, zs->listen_addr.ss_family)) != 0) {
         peer_fail(p, "connect", rc);
         return;
     }
 
+    p->timer = calloc(1, sizeof(*p->timer));
+    uv_timer_init(zs->loop, p->timer);
+    p->timer->data = p;
+    uv_timer_start(p->timer, on_peer_connect_timeout, PEER_CONNECT_TIMEOUT, 0);
+    LIST_INSERT_HEAD(&connecting_peers, p, _connecting);
+    p->connecting = true;
+
     model_map_set_key(&peers, &p->key, sizeof(p->key), p);
     p->registered = true;
 
-    rc = ziti_accept(client, on_peer_accepted, NULL);
-    if (rc != ZITI_OK) {
-        peer_fail(p, "ziti accept", rc);
+    p->connect_req.data = p;
+    rc = uv_tcp_connect(&p->connect_req, &p->tcp, (struct sockaddr *) &zs->listen_addr, on_peer_connected);
+    if (rc != 0) {
+        peer_fail(p, "connect", rc);
+    }
+}
+
+// The library shuts the contexts down: a client that is not accepted yet goes first, while its context is there to
+// close it. The contexts the library shuts down at other times (enrollment, a load that timed out) have no binds.
+void zl_bind_shutdown(void) {
+    while (!LIST_EMPTY(&connecting_peers)) {
+        peer_fail(LIST_FIRST(&connecting_peers), "connect", ZITI_DISABLED);
     }
 }
 
