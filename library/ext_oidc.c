@@ -104,7 +104,10 @@ struct ext_link_req {
     uv_os_sock_t socks[2]; // the listeners on the IPv6 and the IPv4 loopback, INVALID_SOCK for a family the host lacks
     uv_os_sock_t clt_sock;
     struct auth_req *req;
-    char *code;
+    // what the redirect of the idp has to carry back. The work thread must not read `req`: it can be gone by then.
+    char state[state_code_len];
+    cstr code;
+    cstr error; // the idp refused the login, and said why
     int err;
 };
 
@@ -350,13 +353,20 @@ static int ext_oidc_client_configure(ext_oidc_client_t *clt, oidc_config_cb cb) 
     return 0;
 }
 
+// a client that is gone fails the write, it must not kill the process with SIGPIPE
+#if defined(MSG_NOSIGNAL)
+#define SEND_FLAGS MSG_NOSIGNAL
+#else
+#define SEND_FLAGS 0
+#endif
+
 static int write_all(uv_os_sock_t sock, const char *buf, size_t len) {
     while (len > 0) {
         ssize_t wc =
 #if _WIN32
                 send(sock, buf, len, 0);
 #else
-                write(sock, buf, len);
+                send(sock, buf, len, SEND_FLAGS);
 #endif
         if (wc < 0) {
             int err = sock_error;
@@ -544,32 +554,196 @@ static int set_blocking(uv_os_sock_t sock) {
     return 0;
 }
 
-static void url_decode(const char *src, size_t src_len, char *dest) {
-    char *p = dest;
+// Decodes a component of a query (`%XX` and `+`) onto the end of `out`. Fails for a `%00`, a string has no room for it.
+static bool url_decode(const char *src, size_t src_len, cstr *out) {
     const char *end = src + src_len;
     while (src < end) {
-        if (*src == '%' && isxdigit((unsigned char) src[1]) && isxdigit((unsigned char) src[2])) {
+        char c = *src;
+        if (c == '%' && isxdigit((unsigned char) src[1]) && isxdigit((unsigned char) src[2])) {
             char hex[3] = { src[1], src[2], '\0' };
-            *p++ = (char) strtol(hex, NULL, 16);
+            c = (char) strtol(hex, NULL, 16);
+            if (c == 0) return false;
             src += 3;
-        } else if (*src == '+') {
-            *p++ = ' ';
-            src++;
         } else {
-            if (*src != '&') {
-                *p++ = *src;
-            }
+            if (c == '+') c = ' ';
             src++;
         }
+        cstr_append_n(out, &c, 1);
     }
-    *p = '\0';
+    return true;
 }
 
+// Puts the value of the first parameter `name` of `query` (`a=b&c=d`), decoded, in `value`.
+// Returns false, with `value` empty, if there is none.
+static bool query_param(const char *query, const char *name, cstr *value) {
+    cstr_clear(value);
+    size_t name_len = strlen(name);
+    while (*query) {
+        size_t len = strcspn(query, "&");
+        const char *eq = memchr(query, '=', len);
+        size_t key_len = eq ? (size_t) (eq - query) : len;
+        if (key_len == name_len && strncmp(query, name, name_len) == 0) {
+            const char *val = eq ? eq + 1 : query + len;
+            if (url_decode(val, (size_t) (query + len - val), value)) {
+                return true;
+            }
+            cstr_clear(value);
+            return false;
+        }
+        query += len;
+        if (*query == '&') query++;
+    }
+    return false;
+}
+
+// What the idp said instead of a code: `error` and `error_description`, for the user to read and for the log.
+static cstr idp_error_text(const cstr *error, const cstr *description) {
+    cstr text = cstr_from(cstr_str(error));
+    if (!cstr_is_empty(description)) {
+        cstr_append_fmt(&text, ": %s", cstr_str(description));
+    }
+    if (cstr_size(&text) > 256) {
+        cstr_resize(&text, 256, '\0');
+    }
+    for (char *p = cstr_data(&text); *p; p++) {
+        if ((unsigned char) *p < 0x20 || *p == 0x7f) *p = ' ';
+    }
+    return text;
+}
+
+enum callback_kind {
+    CALLBACK_CODE,      // the answer of the idp to this login, with a code
+    CALLBACK_ERROR,     // the answer of the idp to this login, a refusal
+    CALLBACK_NOT_FOUND, // not a request for the callback
+    CALLBACK_REJECTED,  // a request for the callback that is not the answer to this login
+};
+
+// Takes the first line of a request to the listener (NUL-terminated, without its line end) and tells what it is.
+// Only the redirect of the idp, `GET /auth/callback?...&state=<state of this login>`, is an answer.
+static enum callback_kind parse_callback(char *line, const char *state, cstr *code, cstr *error) {
+    if (strncmp(line, "GET ", 4) != 0) return CALLBACK_REJECTED;
+
+    char *target = line + 4;
+    char *version = strchr(target, ' ');
+    if (version == NULL || strncmp(version + 1, "HTTP/", 5) != 0) return CALLBACK_REJECTED;
+    *version = '\0';
+
+    const char *query = "";
+    char *qm = strchr(target, '?');
+    if (qm) {
+        *qm = '\0';
+        query = qm + 1;
+    }
+    if (strcmp(target, auth_url_path) != 0) return CALLBACK_NOT_FOUND;
+
+    cstr got = cstr_init();
+    size_t state_size = strlen(state);
+    bool ours = query_param(query, "state", &got) && (size_t) cstr_size(&got) == state_size &&
+                sodium_memcmp(cstr_str(&got), state, state_size) == 0;
+    cstr_drop(&got);
+    if (!ours) return CALLBACK_REJECTED;
+
+    cstr err = cstr_init();
+    if (query_param(query, "error", &err)) {
+        cstr description = cstr_init();
+        query_param(query, "error_description", &description);
+        cstr_take(error, idp_error_text(&err, &description));
+        cstr_drop(&err);
+        cstr_drop(&description);
+        return CALLBACK_ERROR;
+    }
+    cstr_drop(&err);
+
+    if (!query_param(query, "code", code) || cstr_is_empty(code)) {
+        return CALLBACK_REJECTED;
+    }
+    return CALLBACK_CODE;
+}
+
+static ssize_t sock_read(uv_os_sock_t sock, char *buf, size_t len) {
+#if _WIN32
+    return recv(sock, buf, (int) len, 0);
+#else
+    return read(sock, buf, len);
+#endif
+}
+
+// Reads the first line of a request, for as long as the client takes to send it (OIDC_REQ_TIMEOUT at most).
+// What came is NUL-terminated in `buf`, cut at the end of the first line; returns false if no line came.
+static bool read_request_line(uv_os_sock_t sock, char *buf, size_t size) {
+    uint64_t deadline = uv_hrtime() + (uint64_t) OIDC_REQ_TIMEOUT * 1000000000ULL;
+    size_t len = 0;
+    while (len < size - 1) {
+        uint64_t now = uv_hrtime();
+        if (now >= deadline) break;
+
+        struct pollfd pfd = {
+            .fd = sock,
+            .events = POLLIN,
+        };
+        if (poll(&pfd, 1, (int) ((deadline - now) / 1000000ULL) + 1) <= 0) break;
+
+        ssize_t c = sock_read(sock, buf + len, size - 1 - len);
+        if (c <= 0) break;
+        len += c;
+        if (memchr(buf, '\n', len)) break;
+    }
+    buf[len] = '\0';
+    buf[strcspn(buf, "\r\n")] = '\0';
+    return len > 0;
+}
+
+// Takes one connection to the listener. Returns true if it was the answer of the idp (elr has what it said),
+// otherwise the client is told no and the listener goes on waiting.
+static bool handle_callback(struct ext_link_req *elr, uv_os_sock_t sock) {
+    char line[4096];
+    enum callback_kind kind = CALLBACK_REJECTED;
+    cstr code = cstr_init();
+    cstr error = cstr_init();
+    if (read_request_line(sock, line, sizeof(line))) {
+        kind = parse_callback(line, elr->state, &code, &error);
+    }
+
+    bool answer = true;
+    switch (kind) {
+        case CALLBACK_CODE:
+            // the browser waits for the verdict on the code, ext_oidc_client_finalize answers it
+            cstr_take(&elr->code, cstr_move(&code));
+            elr->clt_sock = sock;
+            break;
+
+        case CALLBACK_ERROR: {
+            ZITI_LOG(WARN, "the identity provider refused the login: %s", cstr_str(&error));
+            char *body = build_failure_body("OIDC authorization", cstr_str(&error), NULL);
+            send_callback_response(sock, 401, "Unauthorized", body);
+            free(body);
+            cstr_take(&elr->error, cstr_move(&error));
+            break;
+        }
+
+        case CALLBACK_NOT_FOUND:
+            ZITI_LOG(WARN, "ignoring a request to the login listener that is not for the callback");
+            send_callback_response(sock, 404, "Not Found", HTTP_UNEXPECTED_REQUEST_BODY);
+            answer = false;
+            break;
+
+        case CALLBACK_REJECTED:
+        default:
+            ZITI_LOG(WARN, "ignoring a request to the login listener that is not the answer to this login");
+            send_callback_response(sock, 400, "Bad Request", HTTP_UNEXPECTED_REQUEST_BODY);
+            answer = false;
+            break;
+    }
+    cstr_drop(&code);
+    cstr_drop(&error);
+    return answer;
+}
+
+// Waits for the idp's answer to the login on the listener. Anything else that comes is turned down, and does not
+// end the wait: the page of a stranger or a probe of the browser must not be able to cancel a login.
 static void ext_accept(uv_work_t *wr) {
     struct ext_link_req *elr = (struct ext_link_req *) wr;
 
-    int rc = 0;
-    uint64_t timeout = OIDC_ACCEPT_TIMEOUT;
     struct pollfd pfd[2];
     int npfd = 0;
     for (int i = 0; i < 2; i++) {
@@ -580,14 +754,13 @@ static void ext_accept(uv_work_t *wr) {
             npfd++;
         }
     }
-    while(timeout > 0) {
-        rc = poll(pfd, npfd, 1000);
+
+    uint64_t deadline = uv_hrtime() + (uint64_t) OIDC_ACCEPT_TIMEOUT * 1000000000ULL;
+    while (true) {
+        // a second at a time, to notice that the login is cancelled
+        int rc = poll(pfd, npfd, 1000);
         if (elr->err == ECANCELED) {
             return;
-        }
-        if (rc == 0) {
-            timeout--;
-            continue;
         }
 
         if (rc < 0) {
@@ -595,91 +768,38 @@ static void ext_accept(uv_work_t *wr) {
             return;
         }
 
-        break;
-    }
+        if (rc == 0) {
+            if (uv_hrtime() >= deadline) {
+                elr->err = ETIMEDOUT;
+                ZITI_LOG(WARN, "redirect_uri was not called in time");
+                return;
+            }
+            continue;
+        }
 
-    if (rc == 0) {
-        elr->err = ETIMEDOUT;
-        ZITI_LOG(WARN, "redirect_uri was not called in time");
-        return;
-    }
+        for (int i = 0; i < npfd; i++) {
+            if (pfd[i].revents == 0) {
+                continue;
+            }
 
-    uv_os_sock_t ready = pfd[0].fd;
-    for (int i = 0; i < npfd; i++) {
-        if (pfd[i].revents != 0) {
-            ready = pfd[i].fd;
-            break;
+            uv_os_sock_t clt = accept(pfd[i].fd, NULL, NULL);
+            if (clt == INVALID_SOCK) {
+                int err = sock_error;
+#if !_WIN32
+                if (err == ECONNABORTED || err == EINTR) {
+                    continue; // the client is gone already
+                }
+#endif
+                elr->err = err;
+                ZITI_LOG(WARN, "failed to accept callback connection: %d/%s", elr->err, strerror(elr->err));
+                return;
+            }
+
+            if (handle_callback(elr, clt)) {
+                return;
+            }
         }
     }
-    uv_os_sock_t clt = accept(ready, NULL, NULL);
-    if (clt < 0) {
-        elr->err = sock_error;
-        ZITI_LOG(WARN, "failed to accept callback connection: %d/%s", elr->err, strerror(elr->err));
-        return;
-    }
-
-    struct pollfd cpfd = {
-        .fd = clt,
-        .events = POLLIN,
-    };
-    rc = poll(&cpfd, 1, OIDC_REQ_TIMEOUT * 1000);
-    if (rc <= 0) {
-        elr->err = rc == 0 ? ETIMEDOUT : sock_error;
-        close_socket(clt);
-        return;
-    }
-
-    char buf[4096];
-    ssize_t c;
-#if _WIN32
-    c = recv(clt, buf, sizeof(buf) -1, 0);
-#else
-    c = read(clt, buf, sizeof(buf) - 1);
-#endif
-    if (c < 0) {
-        int err = sock_error;
-        ZITI_LOG(ERROR, "read failed: %d/%s", err, strerror(err));
-        elr->err = err;
-        close_socket(clt);
-        return;
-    }
-
-    buf[c] = 0;
-
-    char *cs = strstr(buf, "code=");
-    // the code is part of the request target, and a space ends the target in a complete request line
-    char *ce = cs ? strchr(cs, ' ') : NULL;
-    if (!ce) {
-        ZITI_LOG(WARN, "no code parameter found: %s", buf);
-        char resp[] = "HTTP/1.1 400 Invalid Request\r\n"
-                      "Content-Type: text/html\r\n"
-                      "Connection: close\r\n"
-                      "\r\n"
-                      "<body>Unexpected auth request:<pre>";
-#if _WIN32
-        send(clt, resp, sizeof(resp), 0);
-        send(clt, buf, c, 0);
-#else
-        if (write(clt, resp, sizeof(resp) - 1) <= 0 ||
-            write(clt, buf, c) <= 0) {
-            ZITI_LOG(DEBUG, "failed to write error response: %s", strerror(sock_error));
-        }
-#endif
-        close_socket(clt);
-        return;
-    }
-    cs += strlen("code=");
-    *ce = 0;
-    char *amp = strchr(cs, '&');
-    if (amp) {
-        ce = amp;
-    }
-
-    size_t param_len = ce - cs;
-    char* decoded_code = calloc(param_len + 1, sizeof(char));
-    url_decode(cs, param_len, decoded_code);
-    elr->code = decoded_code;
-    elr->clt_sock = clt;
 }
 
 static void ext_done(uv_work_t *wr, int status) {
@@ -697,19 +817,21 @@ static void ext_done(uv_work_t *wr, int status) {
     if (status != UV_ECANCELED && elr->err != ECANCELED) {
         struct auth_req *req = elr->req;
         req->elr = NULL;
-        if (elr->code) {
+        if (!cstr_is_empty(&elr->code)) {
             req->clt_sock = elr->clt_sock;
             elr->clt_sock = INVALID_SOCK;
-            request_token(req, elr->code);
+            request_token(req, cstr_str(&elr->code));
         } else {
-            failed_auth_req(req, elr->err ? strerror(elr->err) : "code not received");
+            failed_auth_req(req, !cstr_is_empty(&elr->error) ? cstr_str(&elr->error) :
+                                 elr->err ? strerror(elr->err) : "code not received");
         }
     }
 
     if (elr->clt_sock != INVALID_SOCK) {
         close_socket(elr->clt_sock);
     }
-    free(elr->code);
+    cstr_drop(&elr->code);
+    cstr_drop(&elr->error);
     free(elr);
 }
 
@@ -803,6 +925,7 @@ static void ext_start_auth(auth_req *req, const char *ep, int qc, tlsuv_http_pai
     memcpy(elr->socks, socks, sizeof(socks));
     elr->clt_sock = INVALID_SOCK;
     elr->req = req;
+    memcpy(elr->state, req->state, sizeof(elr->state));
     int rc = uv_queue_work(loop, &elr->wr, ext_accept, ext_done);
     if (rc != 0) {
         free(elr);

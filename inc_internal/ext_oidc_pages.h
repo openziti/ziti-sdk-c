@@ -130,6 +130,14 @@ static const char HTTP_FAILURE_HEADER[] =
         "    <p>Please return to the application to try again.</p>\n"
         "    <p>You may close this window.</p>\n";
 
+// the answer to a request to the callback that is not the idp's answer to the login. It says nothing of the request.
+static const char HTTP_UNEXPECTED_REQUEST_BODY[] =
+        "<!DOCTYPE html>\n"
+        "<html lang=\"en\">\n"
+        "<head><meta charset=\"utf-8\"><title>OpenZiti Authentication</title></head>\n"
+        "<body>Unexpected request.</body>\n"
+        "</html>\n";
+
 static const char HTTP_FAILURE_FOOTER[] =
         "  </div>\n"
         "</body>\n"
