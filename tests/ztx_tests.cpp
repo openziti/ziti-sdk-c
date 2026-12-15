@@ -19,6 +19,8 @@
 
 #include "catch2_includes.hpp"
 
+#include <cstdarg>
+#include <cstdio>
 #include <uv.h>
 #include <ziti/ziti.h>
 #include <ziti/errors.h>
@@ -176,6 +178,50 @@ TEST_CASE("ziti_shutdown completes after a TLS init failure", "[ztx]") {
     CHECK(test.init_err == ZITI_INVALID_CONFIG);
     CHECK_FALSE(timed_out);
     CHECK(test.disabled);
+}
+
+namespace {
+    int dump_to_string(void *ctx, const char *fmt, ...) {
+        char line[8192];
+        va_list args;
+        va_start(args, fmt);
+        int len = vsnprintf(line, sizeof(line), fmt, args);
+        va_end(args);
+        ((std::string *) ctx)->append(line);
+        return len;
+    }
+}
+
+// a context that is disabled has no controller connection: no version, no URL in use
+TEST_CASE("ziti_dump of a disabled context", "[ztx]") {
+    using Catch::Matchers::ContainsSubstring;
+
+    // only the controller list, no single controller URL
+    ziti_config cfg = {};
+    model_list_append(&cfg.controllers, (void *) "https://192.0.2.1:1280");
+
+    ziti_context ztx = nullptr;
+    REQUIRE(ziti_context_init(&ztx, &cfg) == ZITI_OK);
+    model_list_clear(&cfg.controllers, nullptr);
+
+    ziti_options opts = {};
+    opts.disabled = true;
+    REQUIRE(ziti_context_set_options(ztx, &opts) == ZITI_OK);
+
+    uv_loop_t *loop = test_loop();
+    REQUIRE(ziti_context_run(ztx, loop) == ZITI_OK);
+    uv_run(loop, UV_RUN_DEFAULT);
+    REQUIRE_FALSE(ziti_is_enabled(ztx));
+
+    std::string out;
+    ziti_dump(ztx, dump_to_string, &out);
+    INFO(out);
+    CHECK_THAT(out, ContainsSubstring("\nenabled[false]\n"));
+    CHECK_THAT(out, ContainsSubstring("\nController:\t[<unknown>] https://192.0.2.1:1280\n"));
+    CHECK_THAT(out, !ContainsSubstring("(null)"));
+
+    ziti_shutdown(ztx);
+    uv_run(loop, UV_RUN_DEFAULT);
 }
 
 TEST_CASE("load_tls reports a key the win32crypto key store cannot persist", "[crypto]") {

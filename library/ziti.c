@@ -56,8 +56,11 @@
 #define AUTH_RETRY_BASE_MS 1000
 #define AUTH_RETRY_MAX_BACKOFF 5
 
+// a config may list its controllers without a single URL: ziti_context_init() leaves the list non-empty
 #define ztx_controller(ztx) \
-(!cstr_is_empty(&(ztx)->ctrl.url) ? cstr_str(&(ztx)->ctrl.url) : (ztx)->config.controller_url)
+(!cstr_is_empty(&(ztx)->ctrl.url) ? cstr_str(&(ztx)->ctrl.url) :          \
+ (ztx)->config.controller_url ? (ztx)->config.controller_url :            \
+ (const char *) model_list_head(&(ztx)->config.controllers))
 
 int code_to_error(const char *code);
 
@@ -1206,7 +1209,7 @@ void ziti_dump(ziti_context ztx, int (*printer)(void *arg, const char *fmt, ...)
     if (ziti_is_enabled(ztx)) {
         printer(ctx, "enabled[true] uptime[%" PRIu64 "s]\n", (now -  ztx->start)/1000);
     } else {
-        printer(ctx, "enabled[false]");
+        printer(ctx, "enabled[false]\n");
     }
     printer(ctx, "Config Source:\t%s\n", ztx->config.cfg_source ? ztx->config.cfg_source : "(none)");
     if (ztx->id_creds.cert) {
@@ -1217,7 +1220,9 @@ void ziti_dump(ziti_context ztx, int (*printer)(void *arg, const char *fmt, ...)
     }
 
     bool is_ha = ziti_ctrl_has_capability(&ztx->ctrl, ziti_ctrl_cap_HA_CONTROLLER);
-    printer(ctx, "Controller%s:\t[%s] %s\n", is_ha ? "[HA]" : "", ztx->ctrl.version.version, ztx_controller(ztx));
+    // a disabled context has no controller version
+    printer(ctx, "Controller%s:\t[%s] %s\n", is_ha ? "[HA]" : "",
+            ztx->ctrl.version.version ? ztx->ctrl.version.version : "<unknown>", ztx_controller(ztx));
     if (is_ha) {
         const char *url;
         ziti_controller_detail *detail;
