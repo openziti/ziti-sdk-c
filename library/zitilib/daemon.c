@@ -73,7 +73,8 @@ static void child_threadpool(void) {
 }
 
 static void child_init(void) {
-    forked = true;
+    // after Ziti_lib_shutdown() there is no loop to miss: the child can start the library of its own
+    forked = daemon_thread != INVALID_THREAD;
     atexit(child_threadpool);
 }
 #endif

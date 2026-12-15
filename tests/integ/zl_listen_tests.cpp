@@ -471,4 +471,69 @@ TEST_CASE_METHOD(ZitilibTestCase, "zitilib: a forked child accepts ziti clients"
     CHECK(std::string(caller) == client_name);
     check_transfer(clt2, accepted, "hello to the parent");
 }
+
+namespace {
+enum restart_step {
+    RESTART_OK = 0,
+    RESTART_INIT = 10,   // Ziti_lib_init failed
+    RESTART_LOAD,        // the context did not load
+};
+
+// Runs in the child: no Catch2 here.
+int restarted_child(const char *identity) {
+    Ziti_lib_init();
+    if (Ziti_last_error() != ZITI_OK) return RESTART_INIT;
+    ziti_handle_t ztx = ZITI_INVALID_HANDLE;
+    if (Ziti_load_context_with_timeout(&ztx, identity, 5000) != ZITI_OK) return RESTART_LOAD;
+    Ziti_lib_shutdown();
+    return RESTART_OK;
+}
+} // namespace
+
+// A process that shut the library down before it forked (e.g. a daemon that checks its config, then daemonizes) leaves
+// no loop behind: the child starts the library of its own.
+TEST_CASE_METHOD(ZitilibTestCase, "zitilib: a child forked after shutdown starts the library", "[zl-fork]") {
+    auto identity = checkENV("test_client");
+    loadContext(identity);
+    Ziti_lib_shutdown();
+
+    int result[2];  // the child's step, apart from its exit code
+    REQUIRE(pipe(result) == 0);
+    fflush(nullptr);
+    pid_t child = fork();
+    REQUIRE(child != -1);
+    if (child == 0) {
+        close(result[0]);
+        int step = restarted_child(identity);
+        (void) !write(result[1], &step, sizeof(step));
+        close(result[1]);
+        exit(step);
+    }
+    close(result[1]);
+    DEFER {
+        close(result[0]);
+    };
+
+    int status = 0;
+    pid_t done = 0;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while ((done = waitpid(child, &status, WNOHANG)) == 0 && !past(deadline)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (done == 0) {
+        kill(child, SIGKILL);
+        waitpid(child, &status, 0);
+        FAIL("the child did not finish");
+    }
+    REQUIRE(done == child);
+    INFO("child status " << status);
+    REQUIRE_FALSE(WIFSIGNALED(status));
+    REQUIRE(WIFEXITED(status));
+    int step = -1;
+    REQUIRE(read(result[0], &step, sizeof(step)) == (ssize_t) sizeof(step));
+    CHECK(step == RESTART_OK);
+#if !defined(ZL_TEST_ASAN)
+    CHECK(WEXITSTATUS(status) == step);
+#endif
+}
 #endif

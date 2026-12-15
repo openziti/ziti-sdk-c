@@ -55,6 +55,7 @@ typedef int ziti_socket_t;
  * fork() does not copy the processing thread. There, [Ziti_accept()] takes the clients of a socket that listened before
  * the fork, [Ziti_socket()] gives a plain socket, [Ziti_close()] closes the child's copy of a Ziti socket, and the other
  * calls fail ([ZITI_INVALID_STATE]) or leave the work to the system (names, connections to plain addresses).
+ * A child forked after [Ziti_lib_shutdown()] can initialize the library of its own.
  */
 ZITI_FUNC
 void Ziti_lib_init(void);
