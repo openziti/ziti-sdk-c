@@ -51,7 +51,7 @@ struct zl_peer_s {
     cstr caller_id;
     ziti_connection conn;    // the client, until it is bridged
     uv_tcp_t tcp;            // the library's end
-    ziti_sock_t *accepted;   // the socket Ziti_accept gave the application, freed with the bridge
+    ziti_sock_t *accepted;   // the socket Ziti_accept gave the application, freed with the peer
 };
 
 struct accept_req_s {
@@ -335,8 +335,19 @@ ziti_socket_t Ziti_accept(ziti_socket_t server, char *caller, int caller_len) {
     return SOCKET_ERROR;
 }
 
+// the peer is gone, and with it the socket Ziti_accept gave the application: however it ended (the bridge closed, or
+// the client failed after Ziti_accept returned)
 static void on_peer_closed(uv_handle_t *h) {
     struct zl_peer_s *p = h->data;
+    ziti_sock_t *zs = p->accepted;
+    if (zs) {
+        // Ziti_close (or a reuse of the fd) took it out of ziti_sockets already, and left it to be freed here
+        if (zs->fd != SOCKET_ERROR &&
+            model_map_get_key(&ziti_sockets, &zs->fd, sizeof(zs->fd)) == zs) {
+            model_map_remove_key(&ziti_sockets, &zs->fd, sizeof(zs->fd));
+        }
+        free(zs);
+    }
     cstr_drop(&p->caller_id);
     free(p);
 }
@@ -362,20 +373,11 @@ static void peer_fail(struct zl_peer_s *p, const char *what, int err) {
     }
 }
 
-// the bridge is over: the library's end goes, and with it the socket Ziti_accept gave the application
+// the bridge is over: the library's end goes
 static void on_peer_bridge_close(uv_handle_t *h) {
     struct zl_peer_s *p = h->data;
     ZITI_LOG(DEBUG, "fd[%d] client[%s]: closed", p->server, cstr_str(&p->caller_id));
     peer_unregister(p);
-    ziti_sock_t *zs = p->accepted;
-    if (zs) {
-        if (zs->fd != SOCKET_ERROR &&
-            model_map_get_key(&ziti_sockets, &zs->fd, sizeof(zs->fd)) == zs) {
-            model_map_remove_key(&ziti_sockets, &zs->fd, sizeof(zs->fd));
-        }
-        free(zs);
-        p->accepted = NULL;
-    }
     uv_close(h, on_peer_closed);
 }
 
@@ -557,7 +559,7 @@ static void close_server(ziti_connection server) {
 void zl_socket_forget(ziti_sock_t *zs) {
     zs->fd = SOCKET_ERROR;
     if (!zs->bound) {
-        // an accepted socket belongs to its bridge, which frees it when it closes
+        // an accepted socket belongs to its peer, which frees it when it closes
         return;
     }
     if (zs->conn) {
