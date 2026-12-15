@@ -1,0 +1,27 @@
+name: Close Released Issues
+
+# Issues linked to a PR ("Fixes #N") stay open after the merge (repo setting
+# "Auto-close issues with merged linked pull requests" is off) and are closed
+# here once a release that contains the PR is published.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  close-issues:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Close issues fixed in this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: .github/scripts/close-released-issues.sh "$TAG"
