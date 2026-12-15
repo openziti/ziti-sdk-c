@@ -621,6 +621,7 @@ int load_file(const char *path, size_t pathlen, char **content, size_t *size) {
     char filename[MAXPATHLEN];
     if (pathlen >= MAXPATHLEN) return UV_ENOMEM;
     uv_file f = -1;
+    bool from_stdin = false; // stdin is the caller's: it stays open
     uv_fs_t fs_req = {0};
 
     if (pathlen > 0) {
@@ -641,6 +642,7 @@ int load_file(const char *path, size_t pathlen, char **content, size_t *size) {
         content_buf = *content;
         content_len = *size;
         f = fileno(stdin);
+        from_stdin = true;
     } else {
         rc = uv_fs_stat(NULL, &fs_req, path, NULL);
         if (rc) {
@@ -682,7 +684,9 @@ int load_file(const char *path, size_t pathlen, char **content, size_t *size) {
     }
 
     uv_fs_req_cleanup(&fs_req);
-    uv_fs_close(NULL, &fs_req, f, NULL);
+    if (!from_stdin) {
+        uv_fs_close(NULL, &fs_req, f, NULL);
+    }
     content_buf[read] = 0;
     *content = content_buf;
     if (size) *size = read;

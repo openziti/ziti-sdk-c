@@ -63,10 +63,14 @@ TEST_CASE("read_file_stdin", "[util]") {
     auto file_size = req.statbuf.st_size;
     uv_fs_req_cleanup(&req);
 
+    // the test process keeps its own stdin, put back at the end (-1: it runs without one)
+    int saved_stdin = dup(fileno(stdin));
+
     auto input = uv_fs_open(nullptr, &req, test_path, 0, O_RDONLY, nullptr);
     REQUIRE(input > 0);
     REQUIRE(dup2(input, fileno(stdin)) == 0);
-
+    uv_fs_req_cleanup(&req);
+    uv_fs_close(nullptr, &req, input, nullptr);
 
     char *content = nullptr;
     size_t size;
@@ -81,8 +85,18 @@ TEST_CASE("read_file_stdin", "[util]") {
     CHECK(content != nullptr);
     CHECK(size == file_size);
 
+    // stdin is the caller's: reading it must not close it
+    uv_fs_t st = {0};
+    CHECK(uv_fs_fstat(nullptr, &st, fileno(stdin), nullptr) == 0);
+    uv_fs_req_cleanup(&st);
+
     free(content);
     uv_fs_req_cleanup(&req);
+
+    if (saved_stdin >= 0) {
+        dup2(saved_stdin, fileno(stdin));
+        close(saved_stdin);
+    }
 }
 
 // The shared retry predicate. Three call sites depend on it: the OIDC auth-flow
