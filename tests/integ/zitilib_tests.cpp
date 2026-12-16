@@ -362,19 +362,9 @@ ziti_handle_t loadBootstrapContext(const std::string &network_jwt, const std::st
     requireSignerListed(ztx, signer);
     return ztx;
 }
-}
 
-// The app picks one of the signers the context lists, and the call gives it the url the user has to open.
-// The pytest plays the browser: it reads the url from LOGIN_URL_FILE, logs in at the idp and delivers the
-// redirect to the SDK's local listener, which lets Ziti_wait_for_auth finish.
-// Env: NETWORK_JWT, IDP_SIGNER (its name), LOGIN_URL_FILE.
-TEST_CASE_METHOD(ZitilibTestCase, "zl-login-external", "[integ][zl-login]") {
-    std::string network_jwt = checkENV("NETWORK_JWT");
-    std::string signer = checkENV("IDP_SIGNER");
-    std::string url_file = checkENV("LOGIN_URL_FILE");
-
-    ziti_handle_t ztx = loadBootstrapContext(network_jwt, signer);
-
+// Starts the login with the signer and hands the url the user has to open to the pytest, which plays the browser.
+void startLoginForBrowser(ziti_handle_t ztx, const std::string &signer, const std::string &url_file) {
     auto login = loginExternalAsync(ztx, signer);
     REQUIRE(login.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
     LoginExternalResult r = login.get();
@@ -388,10 +378,39 @@ TEST_CASE_METHOD(ZitilibTestCase, "zl-login-external", "[integ][zl-login]") {
         std::ofstream(tmp) << r.url;
     }
     REQUIRE(std::rename(tmp.c_str(), url_file.c_str()) == 0);
+}
+}
+
+// The app picks one of the signers the context lists, and the call gives it the url the user has to open.
+// The pytest plays the browser: it reads the url from LOGIN_URL_FILE, logs in at the idp and delivers the
+// redirect to the SDK's local listener, which lets Ziti_wait_for_auth finish.
+// Env: NETWORK_JWT, IDP_SIGNER (its name), LOGIN_URL_FILE.
+TEST_CASE_METHOD(ZitilibTestCase, "zl-login-external", "[integ][zl-login]") {
+    std::string network_jwt = checkENV("NETWORK_JWT");
+    std::string signer = checkENV("IDP_SIGNER");
+    std::string url_file = checkENV("LOGIN_URL_FILE");
+
+    ziti_handle_t ztx = loadBootstrapContext(network_jwt, signer);
+    startLoginForBrowser(ztx, signer, url_file);
 
     int rc = Ziti_wait_for_auth(ztx, 30000);
     INFO("wait for auth: " << rc << "/" << ziti_errorstr(rc));
     CHECK(rc == ZITI_OK);
+}
+
+// The same, and the idp turns the login down (the user says no there): the call says so at once, it does not wait
+// for the time the login has. Env: NETWORK_JWT, IDP_SIGNER (its name), LOGIN_URL_FILE.
+TEST_CASE_METHOD(ZitilibTestCase, "zl-login-external-refused", "[integ][zl-login]") {
+    std::string network_jwt = checkENV("NETWORK_JWT");
+    std::string signer = checkENV("IDP_SIGNER");
+    std::string url_file = checkENV("LOGIN_URL_FILE");
+
+    ziti_handle_t ztx = loadBootstrapContext(network_jwt, signer);
+    startLoginForBrowser(ztx, signer, url_file);
+
+    int rc = Ziti_wait_for_auth(ztx, 30000);
+    INFO("wait for auth: " << rc << "/" << ziti_errorstr(rc));
+    CHECK(rc == ZITI_AUTHENTICATION_FAILED);
 }
 
 // The idp does not answer (it refuses the connection, or takes it and says nothing): the SDK cannot get the url

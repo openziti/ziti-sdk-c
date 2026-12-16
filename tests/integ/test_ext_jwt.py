@@ -27,8 +27,10 @@ import base64
 import hashlib
 import json
 import secrets
+import select
 import socket
 import ssl
+import struct
 import subprocess
 import threading
 import time
@@ -77,6 +79,35 @@ def _request(method, url, *, headers=None, body=None, form=None):
             return resp.status, resp.headers, resp.read().decode()
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read().decode()
+
+
+def _raw_to_loopback(url, request, half_close=False, read_answer=True, read_late=False):
+    """Send the bytes of ``request`` to the listener at the port of ``url``, on ``localhost``.
+
+    ``half_close`` ends the request there, ``read_answer=False`` resets the connection without waiting for the
+    answer: the listener has written to a connection that is gone when it answers. ``read_late`` reads the answer
+    a moment after it starts to come, as a busy browser can: the listener has closed the connection by then, and a
+    reset on that close fails the read. Returns ``(status, text)`` of the answer, ``(None, "")`` for a client that
+    did not wait for it.
+    """
+    port = urllib.parse.urlsplit(url).port
+    # like a browser, this tries each address ``localhost`` has here in turn
+    with socket.create_connection(("localhost", port), timeout=10) as conn:
+        if request:
+            conn.sendall(request)
+        if not read_answer:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # the close is a reset
+            return None, ""
+        if half_close:
+            conn.shutdown(socket.SHUT_WR)
+        if read_late:
+            select.select([conn], [], [], 30)
+            time.sleep(0.2)
+        answer = b""
+        while chunk := conn.recv(65536):
+            answer += chunk
+    head, _, body = answer.decode().partition("\r\n\r\n")
+    return int(head.split(" ", 2)[1]), body
 
 
 def ctrl_login(token):
@@ -143,9 +174,13 @@ def zitilib_env(token):
     return {"NETWORK_JWT": network_jwt(), "IDP_TOKEN": token}
 
 
-def start_browser(idp, user, url_file):
+def start_browser(idp, user, url_file, before=None, answer=None, deliver=None):
     """Plays the user of an interactive login: takes the login url the SDK writes to ``url_file``, logs in at
     the idp and delivers the redirect to the SDK's local listener.
+
+    ``before(redirect)`` runs once the idp has answered and before the redirect is delivered: what it returns
+    is in ``delivered["before"]``. ``answer(redirect)`` gives the url to deliver instead of the redirect.
+    ``deliver(redirect)`` delivers it instead, and gives ``(status, text)`` of the answer.
 
     Returns ``(thread, delivered)``: join the thread, then check ``delivered`` (``error``, or the ``status``
     the listener answered with).
@@ -159,9 +194,14 @@ def start_browser(idp, user, url_file):
                 assert time.monotonic() < deadline, "the SDK gave out no login url"
                 time.sleep(0.05)
             redirect = idp.login(url_file.read_text().strip(), user)
+            if before:
+                delivered["before"] = before(redirect)
             # the redirect names ``localhost``: like a browser, this tries each address it has here in turn, so the
             # SDK's listener has to be on one of them (on Ubuntu ``localhost`` is ``127.0.0.1`` only)
-            delivered["status"], _, delivered["text"] = _request("GET", redirect)
+            if deliver:
+                delivered["status"], delivered["text"] = deliver(redirect)
+            else:
+                delivered["status"], _, delivered["text"] = _request("GET", answer(redirect) if answer else redirect)
         except Exception as e:  # reported by the test, this is not its thread
             delivered["error"] = e
 
@@ -317,6 +357,135 @@ def test_zitilib_login_external(idp, idp_signer, idp_user, enroll_mode, tmp_path
 
     assert "error" not in delivered, delivered.get("error")
     assert delivered.get("status") == 200, delivered
+
+
+def _redirect_with(redirect, path=None, **params):
+    """The target (path and query) of the idp's redirect, with ``path`` and some of its parameters replaced:
+    a parameter given as ``None`` is dropped."""
+    parts = urllib.parse.urlsplit(redirect)
+    query = {**dict(urllib.parse.parse_qsl(parts.query)), **params}
+    query = urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+    return f"{path or parts.path}?{query}"
+
+
+def _get(target, headers=""):
+    return f"GET {target} HTTP/1.1\r\nHost: localhost:20314\r\n{headers}Connection: close\r\n\r\n".encode()
+
+
+# what can reach the listener before the idp's answer does: (the request, the status the listener refuses it with,
+# how the client ends it: "" waits for the answer, "half-close" hangs up the sending side after the request,
+# "hang-up" resets the connection without waiting for the answer. The listener answers it all the same, to a
+# connection that is gone: that must not kill the process with SIGPIPE.)
+STRAY_CALLBACKS = [
+    pytest.param(lambda r: _get(_redirect_with(r, state="not-the-state")), 400, "", id="wrong-state"),
+    pytest.param(lambda r: _get(_redirect_with(r, state=None)), 400, "", id="no-state"),
+    pytest.param(lambda r: _get(_redirect_with(r, path="/other")), 404, "", id="other-path"),
+    pytest.param(lambda r: _get("/<script>alert(1)</script>", "X-Probe: <script>alert(2)</script>\r\n"),
+                 404, "", id="markup-in-request"),
+    pytest.param(lambda r: b"GET /auth/callback?code=x", 400, "half-close", id="cut-short"),
+    pytest.param(lambda r: b"", None, "hang-up", id="reset"),
+]
+
+
+@pytest.mark.parametrize("stray, status, ending", STRAY_CALLBACKS)
+def test_zitilib_login_external_stray_callback(stray, status, ending, idp, idp_signer, idp_user, enroll_mode,
+                                               tmp_path):
+    """The login listener refuses what is not the idp's answer to this login, and the answer still gets through.
+
+    A page in the user's browser, another process or the browser itself can reach the listener first. The refusal
+    shows nothing of the request, and ``zl-login-external`` in zitilib_tests.cpp logs in with the redirect that
+    follows.
+    """
+    enroll_mode("none")
+    ziti_edge("create", "identity", idp_user, "--external-id", idp_user, "-a", "client")
+    url_file = tmp_path / "login-url"
+    env = {"NETWORK_JWT": network_jwt(), "IDP_SIGNER": idp_signer, "LOGIN_URL_FILE": str(url_file)}
+
+    thread, delivered = start_browser(
+        idp, idp_user, url_file,
+        before=lambda redirect: _raw_to_loopback(redirect, stray(redirect), half_close=ending == "half-close",
+                                                 read_answer=ending != "hang-up"))
+    try:
+        run_catch_test(env, tmp_path, test="zl-login-external")
+    finally:
+        thread.join(timeout=10)
+
+    assert "error" not in delivered, delivered.get("error")
+    refused, text = delivered["before"]
+    assert refused == status, text
+    assert "<script" not in text, text
+    assert delivered.get("status") == 200, delivered
+
+
+def test_zitilib_login_external_idle_connection(idp, idp_signer, idp_user, enroll_mode, tmp_path):
+    """A browser can open a connection to the listener and send nothing on it (a preconnect) before the one that
+    carries the redirect: the listener takes the redirect without waiting for the idle one, which it drops unanswered.
+    """
+    enroll_mode("none")
+    ziti_edge("create", "identity", idp_user, "--external-id", idp_user, "-a", "client")
+    url_file = tmp_path / "login-url"
+    env = {"NETWORK_JWT": network_jwt(), "IDP_SIGNER": idp_signer, "LOGIN_URL_FILE": str(url_file)}
+
+    def preconnect(redirect):
+        return socket.create_connection(("localhost", urllib.parse.urlsplit(redirect).port), timeout=10)
+
+    thread, delivered = start_browser(idp, idp_user, url_file, before=preconnect)
+    try:
+        run_catch_test(env, tmp_path, test="zl-login-external")
+    finally:
+        thread.join(timeout=10)
+
+    assert "error" not in delivered, delivered.get("error")
+    assert delivered.get("status") == 200, delivered
+    with delivered["before"] as idle:
+        assert idle.recv(65536) == b"", "the idle connection was answered before the redirect was taken"
+
+
+def test_zitilib_login_external_large_request(idp, idp_signer, idp_user, enroll_mode, tmp_path):
+    """The redirect can come with big headers (the cookies a browser keeps for ``localhost``): the listener reads
+    all of the request before it answers. A close with some of it unread resets the connection, which can lose the
+    page (Windows drops what the browser has not read yet): here the answer is read late, up to the end of the
+    connection, and a reset fails it."""
+    enroll_mode("none")
+    ziti_edge("create", "identity", idp_user, "--external-id", idp_user, "-a", "client")
+    url_file = tmp_path / "login-url"
+    env = {"NETWORK_JWT": network_jwt(), "IDP_SIGNER": idp_signer, "LOGIN_URL_FILE": str(url_file)}
+
+    cookie = "Cookie: big=" + "x" * 32768 + "\r\n"
+    thread, delivered = start_browser(
+        idp, idp_user, url_file,
+        deliver=lambda redirect: _raw_to_loopback(redirect, _get(_redirect_with(redirect), cookie), read_late=True))
+    try:
+        run_catch_test(env, tmp_path, test="zl-login-external")
+    finally:
+        thread.join(timeout=10)
+
+    assert "error" not in delivered, delivered.get("error")
+    assert delivered.get("status") == 200, delivered
+
+
+def test_zitilib_login_external_refused(idp, idp_signer, idp_user, enroll_mode, tmp_path):
+    """The idp turns the login down, the user said no there: ``zl-login-external-refused`` in zitilib_tests.cpp.
+
+    The call fails at once, and the browser is told what the idp said, as text.
+    """
+    enroll_mode("none")
+    url_file = tmp_path / "login-url"
+    env = {"NETWORK_JWT": network_jwt(), "IDP_SIGNER": idp_signer, "LOGIN_URL_FILE": str(url_file)}
+
+    refusal = lambda redirect: urllib.parse.urljoin(redirect, _redirect_with(
+        redirect, code=None, error="access_denied", error_description="<b>no</b> thanks"))
+    thread, delivered = start_browser(idp, idp_user, url_file, answer=refusal)
+    try:
+        run_catch_test(env, tmp_path, test="zl-login-external-refused")
+    finally:
+        thread.join(timeout=10)
+
+    assert "error" not in delivered, delivered.get("error")
+    assert delivered.get("status") == 401, delivered
+    assert "access_denied" in delivered["text"]
+    assert "&lt;b&gt;no&lt;/b&gt; thanks" in delivered["text"]
+    assert "<b>no</b>" not in delivered["text"]
 
 
 @pytest.fixture
