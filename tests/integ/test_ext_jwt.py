@@ -27,6 +27,7 @@ import base64
 import hashlib
 import json
 import secrets
+import select
 import socket
 import ssl
 import struct
@@ -80,12 +81,14 @@ def _request(method, url, *, headers=None, body=None, form=None):
         return e.code, e.headers, e.read().decode()
 
 
-def _raw_to_loopback(url, request, half_close=False, read_answer=True):
+def _raw_to_loopback(url, request, half_close=False, read_answer=True, read_late=False):
     """Send the bytes of ``request`` to the listener at the port of ``url``, on ``localhost``.
 
     ``half_close`` ends the request there, ``read_answer=False`` resets the connection without waiting for the
-    answer: the listener has written to a connection that is gone when it answers. Returns ``(status, text)``
-    of the answer, ``(None, "")`` for a client that did not wait for it.
+    answer: the listener has written to a connection that is gone when it answers. ``read_late`` reads the answer
+    a moment after it starts to come, as a busy browser can: the listener has closed the connection by then, and a
+    reset on that close fails the read. Returns ``(status, text)`` of the answer, ``(None, "")`` for a client that
+    did not wait for it.
     """
     port = urllib.parse.urlsplit(url).port
     # like a browser, this tries each address ``localhost`` has here in turn
@@ -97,6 +100,9 @@ def _raw_to_loopback(url, request, half_close=False, read_answer=True):
             return None, ""
         if half_close:
             conn.shutdown(socket.SHUT_WR)
+        if read_late:
+            select.select([conn], [], [], 30)
+            time.sleep(0.2)
         answer = b""
         while chunk := conn.recv(65536):
             answer += chunk
@@ -168,12 +174,13 @@ def zitilib_env(token):
     return {"NETWORK_JWT": network_jwt(), "IDP_TOKEN": token}
 
 
-def start_browser(idp, user, url_file, before=None, answer=None):
+def start_browser(idp, user, url_file, before=None, answer=None, deliver=None):
     """Plays the user of an interactive login: takes the login url the SDK writes to ``url_file``, logs in at
     the idp and delivers the redirect to the SDK's local listener.
 
     ``before(redirect)`` runs once the idp has answered and before the redirect is delivered: what it returns
     is in ``delivered["before"]``. ``answer(redirect)`` gives the url to deliver instead of the redirect.
+    ``deliver(redirect)`` delivers it instead, and gives ``(status, text)`` of the answer.
 
     Returns ``(thread, delivered)``: join the thread, then check ``delivered`` (``error``, or the ``status``
     the listener answered with).
@@ -191,7 +198,10 @@ def start_browser(idp, user, url_file, before=None, answer=None):
                 delivered["before"] = before(redirect)
             # the redirect names ``localhost``: like a browser, this tries each address it has here in turn, so the
             # SDK's listener has to be on one of them (on Ubuntu ``localhost`` is ``127.0.0.1`` only)
-            delivered["status"], _, delivered["text"] = _request("GET", answer(redirect) if answer else redirect)
+            if deliver:
+                delivered["status"], delivered["text"] = deliver(redirect)
+            else:
+                delivered["status"], _, delivered["text"] = _request("GET", answer(redirect) if answer else redirect)
         except Exception as e:  # reported by the test, this is not its thread
             delivered["error"] = e
 
@@ -404,6 +414,53 @@ def test_zitilib_login_external_stray_callback(stray, status, ending, idp, idp_s
     refused, text = delivered["before"]
     assert refused == status, text
     assert "<script" not in text, text
+    assert delivered.get("status") == 200, delivered
+
+
+def test_zitilib_login_external_idle_connection(idp, idp_signer, idp_user, enroll_mode, tmp_path):
+    """A browser can open a connection to the listener and send nothing on it (a preconnect) before the one that
+    carries the redirect: the listener takes the redirect without waiting for the idle one, which it drops unanswered.
+    """
+    enroll_mode("none")
+    ziti_edge("create", "identity", idp_user, "--external-id", idp_user, "-a", "client")
+    url_file = tmp_path / "login-url"
+    env = {"NETWORK_JWT": network_jwt(), "IDP_SIGNER": idp_signer, "LOGIN_URL_FILE": str(url_file)}
+
+    def preconnect(redirect):
+        return socket.create_connection(("localhost", urllib.parse.urlsplit(redirect).port), timeout=10)
+
+    thread, delivered = start_browser(idp, idp_user, url_file, before=preconnect)
+    try:
+        run_catch_test(env, tmp_path, test="zl-login-external")
+    finally:
+        thread.join(timeout=10)
+
+    assert "error" not in delivered, delivered.get("error")
+    assert delivered.get("status") == 200, delivered
+    with delivered["before"] as idle:
+        assert idle.recv(65536) == b"", "the idle connection was answered before the redirect was taken"
+
+
+def test_zitilib_login_external_large_request(idp, idp_signer, idp_user, enroll_mode, tmp_path):
+    """The redirect can come with big headers (the cookies a browser keeps for ``localhost``): the listener reads
+    all of the request before it answers. A close with some of it unread resets the connection, which can lose the
+    page (Windows drops what the browser has not read yet): here the answer is read late, up to the end of the
+    connection, and a reset fails it."""
+    enroll_mode("none")
+    ziti_edge("create", "identity", idp_user, "--external-id", idp_user, "-a", "client")
+    url_file = tmp_path / "login-url"
+    env = {"NETWORK_JWT": network_jwt(), "IDP_SIGNER": idp_signer, "LOGIN_URL_FILE": str(url_file)}
+
+    cookie = "Cookie: big=" + "x" * 32768 + "\r\n"
+    thread, delivered = start_browser(
+        idp, idp_user, url_file,
+        deliver=lambda redirect: _raw_to_loopback(redirect, _get(_redirect_with(redirect), cookie), read_late=True))
+    try:
+        run_catch_test(env, tmp_path, test="zl-login-external")
+    finally:
+        thread.join(timeout=10)
+
+    assert "error" not in delivered, delivered.get("error")
     assert delivered.get("status") == 200, delivered
 
 
