@@ -14,6 +14,7 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
+import glob
 import hashlib
 import json
 import logging
@@ -25,6 +26,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+import warnings
 from semver import Version
 
 import pytest
@@ -150,12 +152,47 @@ QS_CTRL_URL = "https://127.0.0.1:1280"  # the controller of the quickstart below
 LEGACY_ROUTER_NAME = "quickstart-router"
 
 
-def start_quickstart(home, log_mode, router_name=None):
+class QuickstartNotReady(Exception):
+    """``ziti edge quickstart`` did not become ready in time; it has been stopped."""
+
+
+def agent_sockets():
+    """The gops sockets of the ziti processes on this host, in the directory Go's ``os.TempDir()`` names."""
+    if os.name == "nt":
+        tmp = os.environ.get("TMP") or os.environ.get("TEMP") or os.environ.get("USERPROFILE", "")
+    else:
+        tmp = os.environ.get("TMPDIR") or "/tmp"
+    return glob.glob(os.path.join(tmp, "gops-agent.*.sock"))
+
+
+def save_agent_stacks(pid, path):
+    """Write the goroutine stacks of the ziti processes that have a gops socket to ``path``, those of ``pid`` first.
+
+    A process that does not answer is named as such.
+    """
+    own = f"gops-agent.{pid}.sock"
+    sockets = sorted(agent_sockets(), key=lambda s: (os.path.basename(s) != own, s))
+    with open(path, "w") as out:
+        print(f"quickstart pid {pid}, {len(sockets)} gops socket(s)", file=out)
+        for sock in sockets:
+            print(f"\n=== {sock}", file=out, flush=True)
+            try:
+                result = subprocess.run([ziti_executable, "agent", "stack", f"--app-addr=unix:{sock}"],
+                                        capture_output=True, text=True, timeout=15)
+                print(f"exit code {result.returncode}\n{result.stdout}{result.stderr}", file=out)
+            except subprocess.TimeoutExpired:
+                print("no answer in 15s", file=out)
+
+
+def start_quickstart(home, log_mode, router_name=None, timeout=300):
     """Start ``ziti edge quickstart`` on ``home`` and wait for it to become ready.
 
     Its output goes to ``<home>/qs.log``, opened with ``log_mode``. ``router_name`` pins the name of the router
     (ZITI_ROUTER_NAME): quickstart makes one up from a random id, and a restart on the same home would then look for
     the config of a router that does not exist.
+
+    If it is not ready in ``timeout`` seconds, the goroutine stacks of the ziti processes go to
+    ``<home>/agent-stacks.txt``, it is stopped and QuickstartNotReady is raised.
     """
     env = os.environ.copy()
     if router_name:
@@ -185,10 +222,36 @@ def start_quickstart(home, log_mode, router_name=None):
     proc.log_reader = threading.Thread(target=_reader, daemon=True)
     proc.log_reader.start()
 
-    if not ready.wait(timeout=300):
-        proc.kill()
-        pytest.fail("quickstart did not become ready within 300s")
+    if not ready.wait(timeout=timeout):
+        stacks = os.path.join(home, "agent-stacks.txt")
+        try:
+            save_agent_stacks(proc.pid, stacks)
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.log_reader.join(timeout=5)
+        raise QuickstartNotReady(f"quickstart did not become ready within {timeout}s, see {stacks}")
     return proc
+
+
+# a quickstart is ready in about 15 s on the CI runners
+QS_FIRST_WAIT = 60
+
+
+def start_new_quickstart(home, router_name=None):
+    """Start quickstart on the new ``home``. If it is not ready in QS_FIRST_WAIT seconds, start it once more on an
+    empty home, with the full wait.
+
+    ziti v2.0.x quickstart hangs now and then on Windows in its cluster init step (``agent cluster init --pid``,
+    replaced in ziti 2.1). The home of the attempt that hung stays next to ``home``, with ``-not-ready`` added.
+    """
+    try:
+        return start_quickstart(home, "wt", router_name, timeout=QS_FIRST_WAIT)
+    except QuickstartNotReady as e:
+        warnings.warn(f"{e}; starting it again on a new home")
+    os.rename(home, f"{home}-not-ready")
+    os.makedirs(home)
+    return start_quickstart(home, "wt", router_name)
 
 
 def stop_quickstart(proc):
@@ -224,9 +287,9 @@ def quickstart(tmp_path_factory, quickstart_home):
     ``edge-oidc`` binding out of ``ctrl.yaml``, start again.
     """
     if not legacy_auth():
-        proc = start_quickstart(quickstart_home, "wt")
+        proc = start_new_quickstart(quickstart_home)
     else:
-        proc = start_quickstart(quickstart_home, "wt", LEGACY_ROUTER_NAME)
+        proc = start_new_quickstart(quickstart_home, LEGACY_ROUTER_NAME)
         stop_quickstart(proc)
 
         remove_oidc_binding_from_file(os.path.join(quickstart_home, "ctrl.yaml"))
