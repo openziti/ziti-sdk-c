@@ -118,6 +118,7 @@ SET(ZITI_SRC_FILES
         ext_oidc.c
         session_certs.c
         cert_ext_client.c
+        session_cert_req.c
         e2ee/e2ee_tls.c
         e2ee/e2ee_libsodium.c
         e2ee/e2ee_none.c
