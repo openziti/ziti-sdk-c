@@ -519,3 +519,39 @@ TEST_CASE("a data cb set after the FIN gets the EOF", "[connect]") {
 
     f.dispose(conn);
 }
+
+TEST_CASE("a data cb set after the conn ended gets what was held", "[connect]") {
+    ztx_fixture f;
+    auto conn = f.new_conn(nullptr);
+
+    SECTION("the peer sent data and closed") {
+        f.receive(conn, ContentTypeData, "abc", EDGE_FIN);
+        f.receive(conn, ContentTypeStateClosed, "closed");
+        REQUIRE(conn->state == Disconnected);
+
+        REQUIRE(ziti_conn_set_data_cb(conn, on_data) == ZITI_OK);
+        run_all_due(&f.ztx);
+        CHECK(f.app.data == "abc");
+        CHECK(f.app.data_cb == std::vector<ssize_t>{ZITI_EOF, ZITI_CONN_CLOSED});
+    }
+
+    SECTION("a local failure keeps its error") {
+        install(f.e2ee, conn);
+        f.e2ee.fail_decrypt = true;
+        f.receive(conn, ContentTypeData, "abc");
+        REQUIRE(conn->state == Disconnected);
+
+        REQUIRE(ziti_conn_set_data_cb(conn, on_data) == ZITI_OK);
+        run_all_due(&f.ztx);
+        CHECK(f.app.data.empty());
+        CHECK(f.app.data_cb == std::vector<ssize_t>{ZITI_CRYPTO_FAIL});
+    }
+
+    // the end is reported once
+    auto reported = f.app.data_cb;
+    CHECK(ziti_conn_set_data_cb(conn, on_data) == ZITI_CONN_CLOSED);
+    run_all_due(&f.ztx);
+    CHECK(f.app.data_cb == reported);
+
+    f.dispose(conn);
+}

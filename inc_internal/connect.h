@@ -107,6 +107,7 @@ struct ziti_conn {
             enum conn_state state;
             bool fin_sent;
             int fin_recv; // 0 - not received, 1 - received, 2 - called app data cb
+            int end_err; // the conn ended while there was no data cb: reported once one is set
             bool disconnecting;
 
             deadline_t flusher;
