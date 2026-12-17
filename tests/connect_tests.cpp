@@ -123,6 +123,15 @@ namespace {
         return on_data(conn, data, len);
     }
 
+    // takes no data, as a slow app does: what comes waits in the conn
+    ssize_t on_data_stalled(ziti_connection conn, const uint8_t *data, ssize_t len) {
+        if (data == nullptr) {
+            app_of(conn)->data_cb.push_back(len);
+            return len;
+        }
+        return 0;
+    }
+
     void on_write(ziti_connection conn, ssize_t status, void *) { app_of(conn)->write_cb.push_back(status); }
 
     // ztx_process_deadlines is static: run the due deadlines the same way
@@ -552,6 +561,38 @@ TEST_CASE("a data cb set after the conn ended gets what was held", "[connect]") 
     CHECK(ziti_conn_set_data_cb(conn, on_data) == ZITI_CONN_CLOSED);
     run_all_due(&f.ztx);
     CHECK(f.app.data_cb == reported);
+
+    f.dispose(conn);
+}
+
+// the conn ends while the data cb has stalled: until it is told, the app can still pause and change its data cb, and
+// it gets the held data, the EOF and the end once it takes them
+TEST_CASE("a data cb that stalled when the conn ended can still be changed", "[connect]") {
+    ztx_fixture f;
+    auto conn = f.new_conn(on_data_stalled);
+    // a stalled data cb keeps the flusher busy: run it once, not until it is done
+    message *data = conn_msg(ContentTypeData, conn->rt_conn_id, "abc", EDGE_FIN);
+    message *closed = conn_msg(ContentTypeStateClosed, conn->rt_conn_id, "closed");
+    TAILQ_INSERT_TAIL(&conn->in_q, data, _next);
+    TAILQ_INSERT_TAIL(&conn->in_q, closed, _next);
+    REQUIRE(ziti_conn_set_data_cb(conn, on_data_stalled) == ZITI_OK);
+    run_due(&f.ztx);
+    REQUIRE(conn->state == Disconnected);
+    REQUIRE(buffer_available(conn->inbound) == 3);
+    REQUIRE(f.app.data_cb.empty());
+
+    CHECK(ziti_conn_set_data_cb(conn, nullptr) == ZITI_OK);
+    run_all_due(&f.ztx);
+    CHECK(f.app.data.empty());
+    CHECK(f.app.data_cb.empty());
+
+    REQUIRE(ziti_conn_set_data_cb(conn, on_data) == ZITI_OK);
+    run_all_due(&f.ztx);
+    CHECK(f.app.data == "abc");
+    CHECK(f.app.data_cb == std::vector<ssize_t>{ZITI_EOF, ZITI_CONN_CLOSED});
+
+    // then it is over
+    CHECK(ziti_conn_set_data_cb(conn, on_data) == ZITI_CONN_CLOSED);
 
     f.dispose(conn);
 }

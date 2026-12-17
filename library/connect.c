@@ -1717,9 +1717,8 @@ static void process_edge_message(struct ziti_conn *conn, message *msg) {
                         break;
                     }
                     conn_set_state(conn, conn->close ? Closed : Disconnected);
-                    if (conn->data_cb == NULL) {
-                        conn->end_err = ZITI_CONN_CLOSED;
-                    }
+                    // the flusher tells the data cb, after what it still holds: a stalled data cb is not told yet
+                    conn->end_err = ZITI_CONN_CLOSED;
                     break;
 
                 case Disconnected:
