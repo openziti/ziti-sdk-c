@@ -32,6 +32,7 @@ add_executable(all_tests
         legacy_auth_tests.cpp
         session_cert_req_tests.cpp
         legacy_session_cert_tests.cpp
+        ztx_creds_tests.cpp
         fake_edge_endpoint.h
         issue_cert.h
         reauth_tests.cpp

@@ -261,7 +261,8 @@ static void ztx_set_unauthenticated(ziti_context ztx, const ziti_error *err) {
     free_ziti_api_session_ptr(ztx->session);
     ztx->session = NULL;
 
-    ztx_clear_session_creds(ztx);
+    // a session cert went with the session: the auth method's, and one the context asked for itself
+    ztx_clear_creds(ztx);
 
     model_map_clear(&ztx->sessions, (void (*)(void *)) free_ziti_session_ptr);
 
@@ -330,6 +331,10 @@ static void ztx_set_impossible_to_authenticate(ziti_context ztx, const ziti_erro
     cstr_clear(&ztx->session_token);
     free_ziti_api_session_ptr(ztx->session);
     ztx->session = NULL;
+
+    // the session cert was the auth method's, for the session that is gone: the method frees it once this callback
+    // has returned (the legacy method reports a failed login this way)
+    ztx_clear_creds(ztx);
 
     ziti_ctrl_clear_auth(ctrl);
     ziti_send_event(ztx, &(ziti_event_t){
@@ -733,6 +738,8 @@ static void ziti_stop_internal(ziti_context ztx, void *data) {
         metrics_rate_close(&ztx->down_rate);
 
         if (ztx->auth_method) {
+            // the session cert is the auth method's and goes with it: the contexts stop presenting it first
+            ztx_clear_creds(ztx);
             ztx->auth_method->stop(ztx->auth_method);
             ztx->auth_method->free(ztx->auth_method);
             ztx->auth_method = NULL;
@@ -1253,6 +1260,13 @@ void ziti_dump(ziti_context ztx, int (*printer)(void *arg, const char *fmt, ...)
         const char *cert_text = ztx->session_creds.cert->get_text(ztx->session_creds.cert);
         printer(ctx, "\nSession Cert: ====\n");
         printer(ctx, "%s", cert_text);
+        printer(ctx, "====\n");
+    }
+
+    if (ztx->session_x509.cert) {
+        const char *cert_text = ztx->session_x509.cert->get_text(ztx->session_x509.cert);
+        printer(ctx, "\nPresented Cert: ====\n");
+        printer(ctx, "%s", cert_text ? cert_text : "(no description)");
         printer(ctx, "====\n");
     }
 
@@ -2699,6 +2713,7 @@ static void version_pre_auth_cb(const ziti_ctrl_version *version, const ziti_err
     if (ztx->auth_method && ztx->auth_method->kind != m) {
         ZTX_LOG(INFO, "current auth method does not match controller, switching to %s method",
                 use_oidc ? "OIDC" : "LEGACY");
+        ztx_clear_creds(ztx); // the session cert goes with the method that made it
         ztx->auth_method->stop(ztx->auth_method);
         ztx->auth_method->free(ztx->auth_method);
         ztx->auth_method = NULL;
@@ -2807,6 +2822,8 @@ void ztx_auth_state_cb(void *ctx, ziti_auth_state state, const void *data) {
             // data is what the authentication produced; the token is what the paths below work with
             const char *token = zt_credentials_token(data);
             assert(token);
+            // the cert to present with the token: the X509 credential of the chain, which stays the method's
+            ztx_present_chain(ztx, data);
             if (ztx->awaiting_secondary && ztx->auth_state == ZitiAuthStatePartiallyAuthenticated) {
                 // The auth method refreshed the api session while the context waits for the secondary external login
                 // (the controller does not ask for the token on a refresh). The wait goes on: the app has been asked
