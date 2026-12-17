@@ -31,6 +31,8 @@ add_executable(all_tests
         json_request_tests.cpp
         legacy_auth_tests.cpp
         session_cert_req_tests.cpp
+        legacy_session_cert_tests.cpp
+        fake_edge_endpoint.h
         issue_cert.h
         reauth_tests.cpp
         oidc_transport_tests.cpp

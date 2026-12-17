@@ -45,9 +45,12 @@ typedef struct ziti_ctx *ziti_context;
 typedef struct ziti_auth_method_s ziti_auth_method_t;
 // data depends on the state:
 //   ZitiAuthStateFullyAuthenticated:       const ziti_credential_t * - the head of a chain (next) of everything the authentication
-//                                          produced: the bearer token (JWT or legacy session), which
-//                                          zt_credentials_token() reads. Borrowed for the duration of the
-//                                          call: copy what you keep.
+//                                          produced: the bearer token (JWT or legacy session) followed by at most
+//                                          one X509 credential, the cert the context is to present: the
+//                                          session cert pair the method holds, else the identity cert. All of
+//                                          it is borrowed for the duration of the call, and the pair stays the
+//                                          method's: it is freed only after a callback that replaces or clears
+//                                          it has returned, so copy what you keep but not the key or the cert.
 //   ZitiAuthStatePartiallyAuthenticated:   const ziti_auth_query_mfa *
 //   ZitiAuthStateUnauthenticated,
 //   ZitiAuthImpossibleToAuthenticate:      const ziti_error *
@@ -80,7 +83,8 @@ struct ziti_auth_method_s {
 // with set_endpoint. It makes its own TLS context, trusting `ca` (PEM or a file path; NULL or empty: the system CA
 // store), and presents the identity there, whatever the ziti context presents. NULL if `api` has no base URL or the
 // CA does not load. `identity` is lent and read live, it has to outlive the method: with a key the method logs in with
-// the cert (decided here).
+// the cert (decided here), and with a cert it delivers it with the session. An identity without a key gets a session
+// cert: the method asks the controller for one, owns it, and delivers it with the session.
 ziti_auth_method_t *new_legacy_auth(uv_loop_t *l, const api_path *api, const char *ca, const zt_x509 *identity);
 ziti_auth_method_t *new_oidc_auth(uv_loop_t *l, const api_path *api, const char* ca, zt_x509 *x509);
 
