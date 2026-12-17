@@ -66,9 +66,15 @@ namespace {
             return respond(path, clock_offset, expires_in);
         }) {}
 
+        // a request that is held unanswered ends now, so that the server can stop
+        ~FakeLegacyController() { stalled_release_ = true; }
+
         std::string url() const { return server_.url(); }
 
         std::atomic<int> authenticate_count{0};
+
+        // the first `stall_authentications` requests to /authenticate get no answer (until the controller goes away)
+        std::atomic<int> stall_authentications{0};
 
         // the whole response to POST /authenticate/mfa; set before the context runs
         std::string mfa_reply = not_found();
@@ -101,6 +107,12 @@ namespace {
                                       R"("apiVersions":{"edge":{"v1":{"path":"/edge/client/v1"}}}},"meta":{}})");
             }
             if (ends_with(path, "/authenticate")) {
+                if (stall_authentications.fetch_sub(1) > 0) {
+                    while (!stalled_release_) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    return std::string();
+                }
                 int n = ++authenticate_count;
                 return json_response("200 OK", session_body(n, clock_offset, expires_in, false));
             }
@@ -148,6 +160,7 @@ namespace {
                    R"("authQueries":)" + auth_queries + R"(,"identity":{"id":"fake-id","name":"fake"}},"meta":{}})";
         }
 
+        std::atomic<bool> stalled_release_{false};
         FakeHttpServer server_;
     };
 
@@ -285,6 +298,24 @@ TEST_CASE("legacy-auth-controller-issues-session-without-id-or-token", "[legacy-
     CHECK(ctrl.authenticate_count.load() >= 1);
     CHECK(ctrl.authenticate_count.load() <= 3);
     CHECK(run.fully_authenticated == 0);
+}
+
+// a login that the controller takes and never answers (a controller that went away in the middle of it) is given up
+// after a while and tried again, instead of waiting for good.
+// Hidden: it waits out the real request timeout and a backoff (30-50 s). Run it by hand: all_tests "[request-timeout]"
+TEST_CASE("legacy-auth-login-with-no-answer-is-tried-again", "[.][request-timeout]") {
+    FakeLegacyController ctrl(0, 1800);
+    ctrl.stall_authentications = 1;
+
+    bool authenticated = false;
+    auto run = run_context(ctrl.url(), 90000, [&](const context_run &run) {
+        authenticated = ziti_get_api_session_token(run.ztx) != nullptr;
+        return authenticated;
+    });
+
+    CHECK(authenticated);
+    CHECK(ctrl.count("/authenticate") == 2);
+    CHECK(run.auth_failed == 0);
 }
 
 // a refresh that gets such a session drops it too: the context carries on with the session it has

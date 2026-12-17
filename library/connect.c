@@ -120,7 +120,8 @@ static inline sticky_key_raw req_sticky_key (const struct ziti_conn_req *req) {
 int ziti_conn_set_data_cb(ziti_connection conn, ziti_data_cb cb) {
     if (conn == NULL) return ZITI_INVALID_STATE;
 
-    if (conn->state == Disconnected || conn->state == Closed) {
+    // the app closed it, or its data cb was told the conn ended
+    if (conn->state == Closed || (conn->state == Disconnected && conn->end_err == 0)) {
         return ZITI_CONN_CLOSED;
     }
 
@@ -130,7 +131,9 @@ int ziti_conn_set_data_cb(ziti_connection conn, ziti_data_cb cb) {
     }
 
     conn->data_cb = cb;
-    if (!TAILQ_EMPTY(&conn->in_q) || buffer_available(conn->inbound) > 0) {
+    // a FIN or an end that came while there was no data cb has not been reported yet
+    if (!TAILQ_EMPTY(&conn->in_q) || buffer_available(conn->inbound) > 0 ||
+        (cb && (conn->fin_recv == 1 || conn->end_err != 0))) {
         flush_connection(conn);
     }
     return ZITI_OK;
@@ -969,6 +972,8 @@ static void conn_failed(ziti_connection conn, int err) {
     flush_connection(conn);
     if (conn->data_cb) {
         conn->data_cb(conn, NULL, err);
+    } else {
+        conn->end_err = err;
     }
 }
 
@@ -1077,7 +1082,9 @@ static bool flush_to_client(ziti_connection conn) {
 
     if (conn->state == Disconnected) {
         if (conn->data_cb) {
-            conn->data_cb(conn, NULL, ZITI_CONN_CLOSED);
+            int err = conn->end_err ? conn->end_err : ZITI_CONN_CLOSED;
+            conn->end_err = 0;
+            conn->data_cb(conn, NULL, err);
         }
     }
     return false;
@@ -1131,8 +1138,7 @@ void conn_inbound_data_msg(ziti_connection conn, message *msg) {
     uint8_t *plain_text = malloc(msg->header.body_len);
     if (plain_text == NULL) {
         CONN_LOG(ERROR, "failed to allocate plaintext buffer");
-        conn_set_state(conn, Disconnected);
-        conn->data_cb(conn, NULL, ZITI_ALLOC_FAILED);
+        conn_failed(conn, ZITI_ALLOC_FAILED);
         return;
     }
 
@@ -1608,6 +1614,8 @@ static void queue_edge_message(struct ziti_conn *conn, message *msg, int code) {
                     complete_conn_req(conn, code);
                 } else if (conn->data_cb) {
                     conn->data_cb(conn, NULL, code);
+                } else {
+                    conn->end_err = code;
                 }
                 break;
             default:
@@ -1709,6 +1717,8 @@ static void process_edge_message(struct ziti_conn *conn, message *msg) {
                         break;
                     }
                     conn_set_state(conn, conn->close ? Closed : Disconnected);
+                    // the flusher tells the data cb, after what it still holds: a stalled data cb is not told yet
+                    conn->end_err = ZITI_CONN_CLOSED;
                     break;
 
                 case Disconnected:

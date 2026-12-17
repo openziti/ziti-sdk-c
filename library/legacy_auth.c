@@ -23,6 +23,10 @@
 #define API_SESSION_DELAY_WINDOW_SECONDS 60
 #define API_SESSION_EXPIRATION_TOO_SMALL_SECONDS 120
 
+#define LEGACY_AUTH_CONNECT_TIMEOUT 10000
+// a request the controller took and never answers would hold up the login or the refresh for good
+#define LEGACY_AUTH_REQUEST_TIMEOUT 30000
+
 #define AUTH_LOG(lvl, fmt, ...) ZITI_LOG(lvl, "legacy_auth[%s]: " fmt, auth->http.host, ##__VA_ARGS__)
 
 struct legacy_auth_s {
@@ -83,7 +87,8 @@ ziti_auth_method_t *new_legacy_auth(uv_loop_t *loop, const char *url, tls_contex
     auth->has_x509 = x509;
 
     tlsuv_http_init(loop, &auth->http, url);
-    tlsuv_http_connect_timeout(&auth->http, 10 * 1000);
+    tlsuv_http_connect_timeout(&auth->http, LEGACY_AUTH_CONNECT_TIMEOUT);
+    tlsuv_http_request_timeout(&auth->http, LEGACY_AUTH_REQUEST_TIMEOUT);
     tlsuv_http_set_ssl(&auth->http, tls);
     uv_timer_init(loop, &auth->timer);
     AUTH_LOG(DEBUG, "method initialized");
