@@ -62,6 +62,12 @@ namespace fake_controller {
     constexpr int SHUT_RD_WR = SHUT_RDWR;
     constexpr int SHUT_WR_ONLY = SHUT_WR;
 #endif
+    // a client that is gone (a request it gave up on) fails the send: it must not kill the tests with SIGPIPE
+#if defined(MSG_NOSIGNAL)
+    constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+#else
+    constexpr int SEND_FLAGS = 0;
+#endif
 
     using Headers = std::vector<std::pair<std::string, std::string>>;
 
@@ -297,7 +303,7 @@ namespace fake_controller {
             }
 
             std::string resp = handler_(method, path);
-            send(client, resp.data(), resp.size(), 0);
+            send(client, resp.data(), resp.size(), SEND_FLAGS);
             // a connection that is to stay open after the response (to be cut by the client): the bound is far above
             // what a case waits, so that a run that is stalled for a while does not have the server hang up first, and
             // the server stopping ends it, so that a case that fails does not wait for it
