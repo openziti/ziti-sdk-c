@@ -1138,8 +1138,7 @@ void conn_inbound_data_msg(ziti_connection conn, message *msg) {
     uint8_t *plain_text = malloc(msg->header.body_len);
     if (plain_text == NULL) {
         CONN_LOG(ERROR, "failed to allocate plaintext buffer");
-        conn_set_state(conn, Disconnected);
-        conn->data_cb(conn, NULL, ZITI_ALLOC_FAILED);
+        conn_failed(conn, ZITI_ALLOC_FAILED);
         return;
     }
 
