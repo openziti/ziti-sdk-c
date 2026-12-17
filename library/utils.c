@@ -986,3 +986,24 @@ bool version_at_least(const char *ver, int major, int minor, int patch) {
     while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')) p++;
     return p > hex && (*p == '\0' || *p == '-' || *p == '|');
 }
+
+cstr ziti_api_url(const char *base, const char *path) {
+    struct tlsuv_url_s base_url = {};
+    tlsuv_parse_url(&base_url, base);
+
+    cstr result = cstr_from_fmt("%.*s://%.*s",
+        (int)base_url.scheme_len, base_url.scheme,
+        (int)base_url.hostname_len, base_url.hostname);
+    if (base_url.port) {
+        cstr_append_fmt(&result, ":%d", base_url.port);
+    }
+
+    // older controllers did not have path in the base URL
+    if (base_url.path) {
+        cstr_append_n(&result, base_url.path, (isize)base_url.path_len);
+    } else if (path) {
+        cstr_append(&result, path);
+    }
+
+    return result;
+}

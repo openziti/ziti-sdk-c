@@ -271,6 +271,15 @@ T ctrl_get2(
     return resp.resp;
 }
 
+// a legacy auth method for the edge client API of the controller at `url`, as the context makes one
+static inline ziti_auth_method_t *legacy_auth_for(uv_loop_t *loop, const char *url, const char *ca, const zt_x509 *id) {
+    model_string urls[] = {url, nullptr};
+    api_path api{};
+    api.path = (decltype(api.path)) "/edge/client/v1";
+    api.base_urls = (decltype(api.base_urls)) urls;
+    return new_legacy_auth(loop, &api, ca, id); // the method keeps its own copy of the URL
+}
+
 static inline std::string auth_login(ziti_auth_method_t *m, uv_loop_t *loop) {
     resp_capture<std::string> session;
     m->start(m, [](void *ctx, ziti_auth_state state, const void* data){

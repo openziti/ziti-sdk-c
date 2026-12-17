@@ -71,7 +71,8 @@ TEST_CASE_METHOD(LoopTestCase, "enroll-cert-then-list-services", "[integ][enroll
     REQUIRE(ziti_ctrl_init(loop(), &mtls_ctrl, &cs.cfg.controllers, mtls_tls) == ZITI_OK);
     DEFER { ziti_ctrl_close(&mtls_ctrl); };
 
-    auto *auth = new_legacy_auth(loop(), cs.cfg.controller_url, mtls_tls, true);
+    zt_x509 mtls_id{pk, cert}; // lent to the method: the identity it logs in with
+    auto *auth = legacy_auth_for(loop(), cs.cfg.controller_url, ca, &mtls_id);
     DEFER {
         auth->stop(auth);
         auth->free(auth);

@@ -88,7 +88,7 @@ TEST_CASE("controller_test","[integ]") {
         auto v1 = (const char*)model_map_get(&v->api_versions->edge, "v1");
         CHECK(v1 != nullptr);
 
-        auto auth = new_legacy_auth(loop, config.controller_url, tls, true);
+        auto auth = legacy_auth_for(loop, config.controller_url, config.id.ca, &creds);
         auto token = auth_login(auth, loop);
         CHECK(!token.empty());
         auth->free(auth);
@@ -99,7 +99,7 @@ TEST_CASE("controller_test","[integ]") {
     }
 
     WHEN("try to login and get non-existing service") {
-        ziti_auth_method_t *auth = new_legacy_auth(loop, config.controller_url, tls, true);
+        ziti_auth_method_t *auth = legacy_auth_for(loop, config.controller_url, config.id.ca, &creds);
         auto api_sesh = auth_login(auth, loop);
         ziti_ctrl_set_token(&ctrl, api_sesh.c_str());
         auto s = ctrl_get1(ctrl, ziti_ctrl_get_service, "this-service-should-not-exist");
@@ -109,7 +109,7 @@ TEST_CASE("controller_test","[integ]") {
     }
 
     WHEN("try to login, get service, and session") {
-        ziti_auth_method_t *auth = new_legacy_auth(loop, config.controller_url, tls, true);
+        ziti_auth_method_t *auth = legacy_auth_for(loop, config.controller_url, config.id.ca, &creds);
         auto token = auth_login(auth, loop);
         ziti_ctrl_set_token(&ctrl, token.c_str());
 
@@ -204,7 +204,7 @@ protected:
     void init() {
         REQUIRE(ziti_load_config(&config, TEST_CLIENT) == ZITI_OK);
         REQUIRE(load_tls(&config, &tls, &creds) == ZITI_OK);
-        auth = new_legacy_auth(loop(), config.controller_url, tls, true);
+        auth = legacy_auth_for(loop(), config.controller_url, config.id.ca, &creds);
         result.auth = auth;
     }
 
