@@ -20,6 +20,8 @@
 #include "internal_model.h"
 #include <jwt.h>
 #include "credentials.h"
+#include "issue_cert.h"
+#include <tlsuv/tls_engine.h>
 
 extern "C" int parse_enrollment_jwt(
     const char *token, ziti_enrollment_jwt_header *zejh, ziti_enrollment_jwt *zej,
@@ -239,4 +241,61 @@ TEST_CASE("credential chain: empty and NULL", "[model]") {
     no_token.type = ZITI_CRED_TYPE_X509;
     CHECK(zt_credentials_token(&no_token) == nullptr);
     CHECK(zt_credentials_token(nullptr) == nullptr);
+}
+
+namespace {
+// a key and a cert issued for it: the OpenSSL backend reports an expiration only for a leaf cert
+void makeIssuedPair(tls_context *tls, tlsuv_private_key_t *key, tlsuv_certificate_t *cert) {
+    REQUIRE(tls->generate_key(key) == 0);
+    char *csr = nullptr;
+    size_t csr_len = 0;
+    REQUIRE(tls->generate_csr_to_pem(*key, &csr, &csr_len, "CN", "credential-test", nullptr) == 0);
+    std::string pem = issueCertForCsr(std::string(csr, csr_len), 3600);
+    free(csr);
+    REQUIRE_FALSE(pem.empty());
+    REQUIRE(tls->load_cert(cert, pem.c_str(), pem.size()) == 0);
+}
+} // namespace
+
+TEST_CASE("credential-x509-is-borrowed", "[model][credentials]") {
+    tls_context *tls = default_tls_context();
+    tlsuv_private_key_t key{};
+    tlsuv_certificate_t cert{};
+    makeIssuedPair(tls, &key, &cert);
+
+    ziti_credential_t cred{};
+    REQUIRE(zt_credential_from_x509(key, cert, &cred) == 0);
+    CHECK(cred.type == ZITI_CRED_TYPE_X509);
+    CHECK(cred.x509.key == key);
+    CHECK(cred.x509.cert == cert);
+    CHECK(cred.expiration > 0);
+    CHECK(cred.next == nullptr);
+
+    // the credential is a view: whoever made the pair frees it
+    cert->free(cert);
+    key->free(key);
+    tls->free_ctx(tls);
+}
+
+TEST_CASE("credential-drop-leaves-a-borrowed-pair-alone", "[model][credentials]") {
+    tls_context *tls = default_tls_context();
+    tlsuv_private_key_t key{};
+    tlsuv_certificate_t cert{};
+    makeIssuedPair(tls, &key, &cert);
+
+    ziti_credential_t cred{};
+    REQUIRE(zt_credential_from_x509(key, cert, &cred) == 0);
+    zt_credential_drop(&cred);
+
+    // still alive and usable: a drop that freed them would fail here under ASan
+    CHECK(cert->get_text(cert) != nullptr);
+    char *pem = nullptr;
+    size_t pem_len = 0;
+    CHECK(key->to_pem(key, &pem, &pem_len) == 0);
+    CHECK(pem_len > 0);
+    free(pem);
+
+    cert->free(cert);
+    key->free(key);
+    tls->free_ctx(tls);
 }

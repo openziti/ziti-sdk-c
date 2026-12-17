@@ -187,7 +187,7 @@ void zt_credential_drop(ziti_credential_t *cred) {
     }
     switch (cred->type) {
     case ZITI_CRED_TYPE_X509:
-        zt_x509_drop(&cred->x509);
+        // a view of a key and a cert that belong to whoever made them: nothing to free
         break;
     case ZITI_CRED_TYPE_JWT:
         zt_jwt_drop(&cred->jwt);
