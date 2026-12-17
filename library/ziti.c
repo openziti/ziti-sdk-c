@@ -222,25 +222,6 @@ int load_tls(ziti_config *cfg, tls_context **ctx, struct tls_credentials *creds)
     return rc;
 }
 
-int ziti_set_client_cert(ziti_context ztx, const char *cert_buf, size_t cert_len, const char *key_buf, size_t key_len) {
-    tlsuv_private_key_t pk;
-    tlsuv_certificate_t c;
-    if (ztx->tlsCtx->load_key(&pk, key_buf, key_len)) {
-        return ZITI_KEY_LOAD_FAILED;
-    }
-
-    if (ztx->tlsCtx->load_cert(&c, cert_buf, cert_len)) {
-        pk->free(pk);
-        return ZITI_INVALID_AUTHENTICATOR_CERT;
-    }
-
-    if (ztx->tlsCtx->set_own_cert(ztx->tlsCtx, pk, c)) {
-        return ZITI_INVALID_CERT_KEY_PAIR;
-    }
-
-    return ZITI_OK;
-}
-
 extern void ziti_set_enroll_key_cb(ziti_context ztx, ziti_enroll_key_cb cb, void *ctx) {
     ztx->enroll_key_cb = cb;
     ztx->enroll_key_ctx = ctx;
