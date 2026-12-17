@@ -22,6 +22,7 @@ from test_integ import run_catch_test
 from conftest import ziti_edge
 
 @pytest.mark.require_ziti('>=2.0.0')
+@pytest.mark.requires_oidc
 def test_totp_auth(client_identity, tmp_path):
     policy = "cert-totp"
     ziti_edge("create", "auth-policy", policy,
@@ -41,6 +42,7 @@ def test_mfa_enrolled(client_identity, tmp_path):
 
 
 @pytest.mark.require_ziti('>=2.0.0')
+@pytest.mark.requires_oidc
 def test_totp_token(client_identity, tmp_path):
     """The api session of a TOTP login has its TOTP token, and a code is taken after the login."""
     policy = "cert-totp-token"
@@ -55,6 +57,7 @@ def test_totp_token(client_identity, tmp_path):
 
 
 @pytest.mark.require_ziti('>=2.0.0')
+@pytest.mark.requires_oidc
 def test_totp_enroll_after_login(client_identity, tmp_path):
     """An identity that logged in with its cert enrols MFA: the code of the enrollment buys the TOTP token."""
     env = dict()
@@ -63,6 +66,7 @@ def test_totp_enroll_after_login(client_identity, tmp_path):
 
 
 @pytest.mark.require_ziti('>=2.0.0')
+@pytest.mark.requires_oidc
 def test_totp_posture_check(client_identity, echo_server, test_service, tmp_path):
     """TOTP is part of the dial policy of a service (an MFA posture check) and not of the auth policy.
 
@@ -153,9 +157,14 @@ def test_secondary_ext_jwt_issuer_is_not_the_signer_url(secondary_ext_jwt, idp, 
         ziti_edge("update", "ext-jwt-signer", idp_signer, "--external-auth-url", idp.issuer)
 
 
+# the variants written for the OIDC login only: a legacy one does not pass them
+_oidc = pytest.mark.requires_oidc
+
+
 @pytest.mark.require_ziti('>=2.0.0')
-@pytest.mark.parametrize("variant", ["", "-answered-in-event", "-answered-with-expired", "-other-issuer", "-login-restarted",
-                                     "-refreshed"])
+@pytest.mark.parametrize("variant", [pytest.param("", marks=_oidc), pytest.param("-answered-in-event", marks=_oidc),
+                                     "-answered-with-expired", pytest.param("-other-issuer", marks=_oidc),
+                                     "-login-restarted", pytest.param("-refreshed", marks=_oidc)])
 def test_secondary_ext_jwt_expired(variant, secondary_ext_jwt, idp, idp_user, tmp_path):
     """The secondary token expires and nothing replaces it, as when the IdP session ended.
 
@@ -174,6 +183,7 @@ def test_secondary_ext_jwt_expired(variant, secondary_ext_jwt, idp, idp_user, tm
 
 
 @pytest.mark.require_ziti('>=2.0.0')
+@pytest.mark.requires_oidc
 @pytest.mark.parametrize("variant", ["", "-answered-with-rejected", "-refreshed", "-late-unauthorized"])
 def test_secondary_ext_jwt_rejected(variant, secondary_ext_jwt, idp, idp_user, tmp_path):
     """The controller turns down the secondary token although it has not expired, here for its signature.
@@ -192,6 +202,7 @@ def test_secondary_ext_jwt_rejected(variant, secondary_ext_jwt, idp, idp_user, t
 
 
 @pytest.mark.require_ziti('>=2.0.0')
+@pytest.mark.requires_oidc
 def test_secondary_ext_jwt_issuer_differs(secondary_ext_jwt, idp, idp_signer, idp_user, tmp_path):
     """The signer says its IdP is somewhere else than the issuer of its tokens, and the controller turns a token down.
 
@@ -210,6 +221,7 @@ def test_secondary_ext_jwt_issuer_differs(secondary_ext_jwt, idp, idp_signer, id
 
 
 @pytest.mark.require_ziti('>=2.0.0')
+@pytest.mark.requires_oidc
 def test_secondary_ext_jwt_url_with_trailing_slash(secondary_ext_jwt, idp, idp_signer, idp_user, tmp_path):
     """The URL of the signer has a trailing slash that the issuer of its tokens has not: the same issuer.
 

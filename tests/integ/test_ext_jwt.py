@@ -222,6 +222,7 @@ def test_signer_is_listed(idp, idp_signer):
     assert signer["targetToken"] == "ACCESS"
 
 
+@pytest.mark.requires_oidc  # ctrl_login: the controller's /oidc api
 @pytest.mark.parametrize("token_type", ["access_token", "id_token"])
 def test_login_to_precreated_identity(idp, idp_signer, idp_user, token_type):
     """``enroll none``: the identity exists already, and its external id is the ``sub`` of the token."""
@@ -232,12 +233,14 @@ def test_login_to_precreated_identity(idp, idp_signer, idp_user, token_type):
     assert resp["access_token"]
 
 
+@pytest.mark.requires_oidc
 def test_login_of_unknown_identity_is_rejected(idp, idp_signer, idp_user):
     status, resp = ctrl_login(idp.password_grant(idp_user)["access_token"])
     assert status == 401, resp
     assert not identity_exists(idp_user)
 
 
+@pytest.mark.requires_oidc
 def test_enroll_to_token(idp, idp_signer, idp_user, enroll_mode):
     """``enroll token``: the identity is created on the first token and is then logged in as usual."""
     enroll_mode("token")
