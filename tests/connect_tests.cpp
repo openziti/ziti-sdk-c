@@ -487,3 +487,35 @@ TEST_CASE("multipart message delivery", "[multipart]") {
 
     f.dispose(conn);
 }
+
+TEST_CASE("a data cb set after the FIN gets the EOF", "[connect]") {
+    ztx_fixture f;
+    auto conn = f.new_conn(nullptr);
+
+    SECTION("a FIN with no data") {
+        f.receive(conn, ContentTypeData, "", EDGE_FIN);
+        REQUIRE(conn->fin_recv == 1);
+
+        REQUIRE(ziti_conn_set_data_cb(conn, on_data) == ZITI_OK);
+        run_all_due(&f.ztx);
+        CHECK(f.app.data.empty());
+        CHECK(f.app.data_cb == std::vector<ssize_t>{ZITI_EOF});
+    }
+
+    SECTION("a FIN after data") {
+        f.receive(conn, ContentTypeData, "abc", EDGE_FIN);
+        REQUIRE(conn->fin_recv == 1);
+
+        REQUIRE(ziti_conn_set_data_cb(conn, on_data) == ZITI_OK);
+        run_all_due(&f.ztx);
+        CHECK(f.app.data == "abc");
+        CHECK(f.app.data_cb == std::vector<ssize_t>{ZITI_EOF});
+    }
+
+    // the EOF comes once
+    CHECK(ziti_conn_set_data_cb(conn, on_data) == ZITI_EOF);
+    run_all_due(&f.ztx);
+    CHECK(f.app.data_cb == std::vector<ssize_t>{ZITI_EOF});
+
+    f.dispose(conn);
+}

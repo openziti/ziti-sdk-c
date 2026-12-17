@@ -130,7 +130,9 @@ int ziti_conn_set_data_cb(ziti_connection conn, ziti_data_cb cb) {
     }
 
     conn->data_cb = cb;
-    if (!TAILQ_EMPTY(&conn->in_q) || buffer_available(conn->inbound) > 0) {
+    // a FIN that came while there was no data cb has not been reported yet
+    if (!TAILQ_EMPTY(&conn->in_q) || buffer_available(conn->inbound) > 0 ||
+        (cb && conn->fin_recv == 1)) {
         flush_connection(conn);
     }
     return ZITI_OK;
