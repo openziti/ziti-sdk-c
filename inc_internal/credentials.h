@@ -48,9 +48,9 @@ typedef struct ziti_credential_s {
     ziti_credential_type type;
     uint64_t expiration;
     bool persistent;
-    // chain of credentials that belong together (an authentication hands everything it produced to its
-    // receiver in one chain). the link is not owned: zt_credential_drop() does not follow it, whoever
-    // built each credential releases it. NULL ends the chain
+    // chain of credentials that belong together (an authentication hands the token and the session cert
+    // it is bound to to its receiver in one chain). the link is not owned: zt_credential_drop() does not
+    // follow it, whoever built each credential releases it. NULL ends the chain
     const struct ziti_credential_s *next;
     union {
         // identity key/cert
@@ -70,6 +70,8 @@ extern void zt_credential_drop(ziti_credential_t *cred);
 
 extern int zt_credential_from_jwt(const char *jwt, ziti_credential_t *cred);
 extern int zt_credential_from_legacy(ziti_api_session *session, ziti_credential_t *cred);
+// an X509 credential is a view: it borrows the key and the cert, whoever made them frees them, and
+// zt_credential_drop() frees nothing for it. the expiration is the cert's, 0 when it cannot be read
 extern int zt_credential_from_x509(tlsuv_private_key_t key, tlsuv_certificate_t cert, ziti_credential_t *cred);
 
 // bearer token for the controller from a chain of credentials: the encoded JWT or the legacy session

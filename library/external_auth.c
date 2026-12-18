@@ -344,20 +344,23 @@ static void ztx_on_token_enroll(ziti_enrollment_cert_resp *cert_resp, const ziti
         // The certificate has to work before it is stored: a config the app saves with one that does not is one that
         // cannot start, and the channels would connect with no client identity and be refused, with no event.
         // It goes on the controller TLS context, the router channels and the e2ee contexts, which have their own.
-        int rc = ztx->tlsCtx->load_cert(&ztx->id_creds.cert,
+        // the credentials get it once the contexts took it: a refusal puts the contexts back to the ones there were
+        tlsuv_certificate_t enrolled = NULL;
+        int rc = ztx->tlsCtx->load_cert(&enrolled,
                                         cert_resp->client_cert_pem,
                                         strlen(cert_resp->client_cert_pem));
         if (rc != 0) {
             ZTX_LOG(ERROR, "failed to load enrolled certificate");
             rc = ZITI_INVALID_CERT_KEY_PAIR;
         } else {
-            rc = ztx_set_identity_cert(ztx, ztx->id_creds.key, ztx->id_creds.cert);
+            rc = ztx_set_identity_cert(ztx, ztx->id_creds.key, enrolled);
             if (rc != 0) {
                 ZTX_LOG(ERROR, "failed to set enrolled certificate: %s", ziti_errorstr(rc));
                 // nothing is left half done: no certificate on the controller TLS context, none in the credentials
                 ztx->tlsCtx->set_own_cert(ztx->tlsCtx, NULL, NULL);
-                ztx->id_creds.cert->free(ztx->id_creds.cert);
-                ztx->id_creds.cert = NULL;
+                enrolled->free(enrolled);
+            } else {
+                ztx->id_creds.cert = enrolled;
             }
         }
         if (rc != 0) {

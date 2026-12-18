@@ -30,6 +30,11 @@ add_executable(all_tests
         cert_ext_client_tests.cpp
         json_request_tests.cpp
         legacy_auth_tests.cpp
+        session_cert_req_tests.cpp
+        legacy_session_cert_tests.cpp
+        ztx_creds_tests.cpp
+        fake_edge_endpoint.h
+        issue_cert.h
         reauth_tests.cpp
         oidc_transport_tests.cpp
         ztx_test_helper.c

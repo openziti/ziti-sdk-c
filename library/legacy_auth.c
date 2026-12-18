@@ -13,6 +13,7 @@
 // 	limitations under the License.
 
 #include "auth_method.h"
+#include "session_cert_req.h"
 #include "zt_internal.h"
 #include <assert.h>
 #include <inttypes.h>
@@ -22,6 +23,8 @@
 #define API_SESSION_MINIMUM_REFRESH_DELAY_SECONDS 60
 #define API_SESSION_DELAY_WINDOW_SECONDS 60
 #define API_SESSION_EXPIRATION_TOO_SMALL_SECONDS 120
+// a request for a session cert that is not answered by then is given up: the session is delivered without the cert
+#define CERT_REQUEST_TIMEOUT (10 * 1000)
 
 #define LEGACY_AUTH_CONNECT_TIMEOUT 10000
 // a request the controller took and never answers would hold up the login or the refresh for good
@@ -40,14 +43,27 @@ struct legacy_auth_s {
     ziti_api_session *session;
 
     cstr url;                         // where the method logs in: the base URL of the edge client API, with its path
-    // the identity credentials, lent by whoever made the method and read live: the method presents them
+    // the identity credentials, lent by whoever made the method and read live: the method presents them, delivers the
+    // session with the cert, if there is one, and asks for a session cert when there is no key
     const zt_x509 *identity;
     // the method's own TLS context: it presents the identity's credentials, whatever the ziti context presents
     tls_context *tls;
     zt_x509 own;                      // the identity credentials last set on tls (borrowed)
     bool has_x509;
     cstr primary_jwt;
-    
+
+    // the session cert: the method makes the key, asks for the cert, owns the pair and frees it by the lifetime rule
+    // (only after a callback that replaces or clears it has returned)
+    tlsuv_http_req_t *cert_req;       // the request, while it is in flight
+    // the session is not delivered yet: the answer to the cert request delivers it, or the answer to the refresh
+    // that dropped the request
+    bool cert_deliver;
+    tlsuv_private_key_t pending_key;  // the key of csr_pem, until the cert issued for it arrives
+    char *csr_pem;
+    zt_x509 pair;                     // the pair of the session: every delivery chains it (borrowed)
+    zt_x509 retired;                  // a pair that was replaced or lost, freed once the next callback has returned
+    int64_t pair_due;                 // seconds since the epoch; 0: nothing to renew
+
     int fail_count;
     bool refreshing;
     int closing;                      // the handles still to close before the method is freed
@@ -76,6 +92,14 @@ static void free_body_cb(tlsuv_http_req_t *req, char *body, ssize_t len) {
 
 static void legacy_timer_cb(uv_timer_t *t);
 static void legacy_refresh_session(struct legacy_auth_s *auth);
+static void legacy_cancel_cert_req(struct legacy_auth_s *auth);
+static void legacy_forget_pair(struct legacy_auth_s *auth);
+
+// a session cert is wanted when the identity has no key: a key brings its cert, from the config or held with the key
+// (pkcs11, a keychain)
+static bool legacy_wants_cert(const struct legacy_auth_s *auth) {
+    return auth->identity == NULL || auth->identity->key == NULL;
+}
 
 // the method's connections present the identity's credentials: a cert login needs them. They are set again when the
 // identity has others (a renewed cert), as the one they replace may be freed, and before every cert login, as a new
@@ -201,6 +225,10 @@ static void legacy_auth_dump(ziti_auth_method_t *self, int (*printer)(void *arg,
     printer(ctx, "\tauth_method[Legacy]\n");
     printer(ctx, "\ttype[%s]\n", auth->has_x509 ? "x509" : "ext-jwt");
     printer(ctx, "\turl[%s]\n", cstr_str(&auth->url));
+    printer(ctx, "\tsession cert wanted[%s] presented[%s]%s\n",
+            legacy_wants_cert(auth) ? "true" : "false",
+            auth->pair.cert != NULL ? "true" : "false",
+            auth->cert_req ? " request[in flight]" : "");
 
     if (auth->session) {
         printer(ctx, "\tsession_id[%s]\n", auth->session->id ? auth->session->id : "");
@@ -227,6 +255,13 @@ int legacy_auth_refresh(ziti_auth_method_t *self) {
         AUTH_LOG(DEBUG, "not started: nothing to refresh");
         return UV_EAGAIN;
     }
+
+    // the client carries one request at a time: a refresh would wait behind a request for a cert that is still in
+    // flight, which may never answer. it is dropped, and the answer to the refresh asks again. A session the answer to
+    // the request was to deliver is still not delivered: a failed refresh tries again soon (legacy_session_cb)
+    bool undelivered = auth->cert_deliver;
+    legacy_cancel_cert_req(auth);
+    auth->cert_deliver = undelivered;
 
     if (auth->refreshing) {
         AUTH_LOG(DEBUG, "refresh already in progress");
@@ -296,6 +331,14 @@ void legacy_auth_free(ziti_auth_method_t *self) {
     auth->session = NULL;
     cstr_drop(&auth->primary_jwt);
     cstr_drop(&auth->url);
+    // the pairs are the method's: whoever presents them has let go of them before the method is freed
+    zt_x509_drop(&auth->pair);
+    zt_x509_drop(&auth->retired);
+    if (auth->pending_key) {
+        auth->pending_key->free(auth->pending_key);
+        auth->pending_key = NULL;
+    }
+    FREE(auth->csr_pem);
 
     auth->closing = 2;
     uv_close((uv_handle_t *)&auth->timer, (uv_close_cb)close_cb);
@@ -365,6 +408,208 @@ static int legacy_auth_totp(ziti_auth_method_t *self, const char *code, auth_mfa
     return 0;
 }
 
+// reports a state that clears what the receiver was given: it resets its contexts in the callback, so a pair that was
+// retired is presented by nobody once the callback has returned
+static void legacy_report_failed(struct legacy_auth_s *auth, const ziti_error *err) {
+    auth->cb(auth->ctx, ZitiAuthImpossibleToAuthenticate, err);
+    zt_x509_drop(&auth->retired);
+}
+
+// hands the receiver the session and the cert to present with it, in one chain: the pair of the session, else the
+// identity cert, else the session alone. all of it is borrowed for the duration of the call. then the pair that this
+// delivery replaced is freed: the receiver presents what this callback carried
+static void legacy_deliver(struct legacy_auth_s *auth) {
+    ziti_credential_t cred;
+    zt_credential_from_legacy(auth->session, &cred);
+
+    // a pair is for an identity without a key: one that got a key since (an enrollment to a cert) is delivered without
+    // it, and the pair is retired once this callback has moved the receiver off it
+    const bool unwanted = auth->pair.cert != NULL && !legacy_wants_cert(auth);
+    ziti_credential_t cert_cred;
+    if (auth->pair.cert != NULL && !unwanted) {
+        zt_credential_from_x509(auth->pair.key, auth->pair.cert, &cert_cred);
+        cred.next = &cert_cred;
+    } else if (auth->identity && auth->identity->key != NULL && auth->identity->cert != NULL) {
+        zt_credential_from_x509(auth->identity->key, auth->identity->cert, &cert_cred);
+        cred.next = &cert_cred;
+    }
+
+    auth->cb(auth->ctx, ZitiAuthStateFullyAuthenticated, &cred);
+    zt_credential_drop(&cred); // the chain is not followed: the cert credential is a view
+    zt_x509_drop(&auth->retired);
+    if (unwanted) {
+        legacy_forget_pair(auth);
+    }
+}
+
+// drops a request for a session cert that is still waiting for its answer, and the delivery that waits for it
+static void legacy_cancel_cert_req(struct legacy_auth_s *auth) {
+    if (auth->cert_req != NULL) {
+        tlsuv_http_req_cancel(&auth->http, auth->cert_req);
+        auth->cert_req = NULL;
+    }
+    auth->cert_deliver = false;
+}
+
+// the pair belongs to its session, which is gone: it is retired, not freed, because the receiver may still present it
+// until the callback for the next session has returned. a request for the pair of that session is canceled
+static void legacy_forget_pair(struct legacy_auth_s *auth) {
+    legacy_cancel_cert_req(auth);
+    auth->pair_due = 0;
+    if (auth->pair.cert != NULL || auth->pair.key != NULL) {
+        zt_x509_drop(&auth->retired);
+        auth->retired = auth->pair;
+        memset(&auth->pair, 0, sizeof(auth->pair));
+    }
+}
+
+// the session needs a request for a session cert: the identity has no cert, and the session has no pair yet or the
+// pair is due for renewal
+static bool legacy_needs_cert(const struct legacy_auth_s *auth) {
+    if (auth->session == NULL || !legacy_wants_cert(auth)) {
+        return false;
+    }
+    if (auth->pair.cert == NULL) {
+        return true;
+    }
+    if (auth->pair_due == 0) {
+        return false;
+    }
+    uv_timeval64_t now;
+    uv_gettimeofday(&now);
+    return now.tv_sec >= auth->pair_due;
+}
+
+// the timer wakes for the renewal of the pair when that comes before the next refresh of the session, which carries
+// the renewal. never at once: a pair that is due and could not be renewed is tried again later
+static void legacy_wake_for_pair(struct legacy_auth_s *auth) {
+    if (auth->pair_due == 0 || auth->cert_req != NULL || auth->session == NULL) {
+        return;
+    }
+    uv_timeval64_t now;
+    uv_gettimeofday(&now);
+    int64_t until = auth->pair_due - now.tv_sec;
+    uint64_t until_ms = until > 30 ? (uint64_t) until * 1000 : 30 * 1000;
+    if (!uv_is_active((const uv_handle_t *) &auth->timer) || uv_timer_get_due_in(&auth->timer) > until_ms) {
+        uv_timer_start(&auth->timer, legacy_timer_cb, until_ms, 0);
+    }
+}
+
+// the CSR of the next request: for the key that waits for its first cert, or, for a renewal, for the key the pair
+// already has. a CSR that is still waiting from a request that failed is reused
+static int legacy_prepare_csr(struct legacy_auth_s *auth) {
+    const bool renewal = auth->pair.cert != NULL;
+    tlsuv_private_key_t *key = renewal ? &auth->pair.key : &auth->pending_key;
+    if (!renewal && auth->pending_key == NULL) {
+        FREE(auth->csr_pem); // a CSR is only good for the key it was made for
+    }
+    if (auth->csr_pem != NULL) {
+        return 0;
+    }
+
+    uv_timeval64_t now;
+    uv_gettimeofday(&now);
+    char common_name[65]; // X509.CN has a limit of 64 chars
+    snprintf(common_name, sizeof(common_name), "ziti-sdk-%" PRId64, (int64_t) now.tv_sec);
+    AUTH_LOG(DEBUG, "creating session CSR with CN=%s", common_name);
+    if (zt_session_cert_csr(auth->tls, key, common_name, &auth->csr_pem) != 0) {
+        AUTH_LOG(ERROR, "failed to generate the key or the CSR for the session certificate");
+        return -1;
+    }
+    return 0;
+}
+
+// the controller issued `cert` for our CSR: pair it with the key the CSR was made for. a renewal keeps the key and
+// retires only the cert it replaces. the context that presents it is the receiver's business: this method does not
+// touch the TLS context it was given. `cert` is taken
+static bool legacy_pair_cert(struct legacy_auth_s *auth, tlsuv_certificate_t cert) {
+    const bool renewal = auth->pair.cert != NULL;
+    tlsuv_private_key_t key = renewal ? auth->pair.key : auth->pending_key;
+    if (key == NULL) {
+        AUTH_LOG(WARN, "the controller returned a session certificate, but no CSR was submitted: ignoring it");
+        cert->free(cert);
+        return false;
+    }
+
+    // for the expiration only: a borrowed credential owns nothing
+    ziti_credential_t view;
+    zt_credential_from_x509(key, cert, &view);
+
+    if (renewal) {
+        zt_x509_drop(&auth->retired);
+        auth->retired = (zt_x509){.cert = auth->pair.cert};
+        auth->pair.cert = cert;
+    } else {
+        auth->pair = (zt_x509){.key = key, .cert = cert};
+        auth->pending_key = NULL;
+    }
+    FREE(auth->csr_pem); // a CSR is only good for its key
+    auth->pair_due = zt_session_cert_due_at(view.expiration);
+    if (auth->pair_due == 0) {
+        AUTH_LOG(WARN, "cannot tell when the session certificate expires: it will not be renewed");
+    }
+    return true;
+}
+
+// the answer to the request for a session cert. the session that waited for it is delivered now, with the pair if
+// there is one, else without (a session that was delivered before stays as it is): the next refresh asks again
+static void legacy_cert_cb(tlsuv_http_resp_t *resp, const char *err, json_object *json, void *ctx) {
+    struct legacy_auth_s *auth = ctx;
+    if (auth->cert_req == resp->req) {
+        auth->cert_req = NULL;
+    }
+    if (resp->code == UV_ECANCELED) {
+        return; // the session is gone, or the method is stopping
+    }
+
+    bool paired = false;
+    tlsuv_certificate_t cert = NULL;
+    if (resp->code / 100 == 2 && json != NULL && zt_session_cert_from_response(auth->tls, json, &cert) == 0) {
+        paired = legacy_pair_cert(auth, cert);
+    } else {
+        AUTH_LOG(WARN, "the request for a session certificate failed: %d %s [%s]",
+                 resp->code, resp->status, err ? err : "");
+    }
+
+    if (!paired && auth->pair.cert != NULL) {
+        // a renewal that failed is tried again later, not at once: two thirds of what is left of the cert
+        ziti_credential_t view;
+        zt_credential_from_x509(auth->pair.key, auth->pair.cert, &view);
+        auth->pair_due = zt_session_cert_due_at(view.expiration);
+    }
+
+    if (auth->session != NULL && (paired || auth->cert_deliver)) {
+        auth->cert_deliver = false;
+        legacy_deliver(auth);
+    }
+    legacy_wake_for_pair(auth);
+}
+
+// asks the controller for a session cert for the session, with its token. false if the request cannot be made
+static bool legacy_request_cert(struct legacy_auth_s *auth) {
+    if (legacy_prepare_csr(auth) != 0) {
+        return false;
+    }
+
+    size_t body_len = 0;
+    char *body = zt_session_cert_request_body(auth->csr_pem, &body_len);
+    if (body == NULL) {
+        AUTH_LOG(ERROR, "failed to build the request for a session certificate");
+        return false;
+    }
+
+    AUTH_LOG(DEBUG, "requesting a session certificate for session[%s]", auth->session->id);
+    legacy_present_identity(auth, false);
+    tlsuv_http_req_t *req = ziti_json_request(&auth->http, "POST", "/current-api-session/certificates",
+                                              legacy_cert_cb, auth);
+    tlsuv_http_req_header(req, HTTP_ZT_SESSION, auth->session->token);
+    tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
+    tlsuv_http_req_data(req, body, body_len, free_body_cb);
+    tlsuv_http_req_timeout(req, CERT_REQUEST_TIMEOUT);
+    auth->cert_req = req;
+    return true;
+}
+
 static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_object *json, void *ctx) {
     struct legacy_auth_s *auth = ctx;
     auth->refreshing = false;
@@ -382,12 +627,12 @@ static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_obj
             AUTH_LOG(DEBUG, "session is no longer valid: %s", resp->status);
             free_ziti_api_session_ptr(auth->session);
             auth->session = NULL;
+            legacy_forget_pair(auth);
             AUTH_LOG(DEBUG, "restarting authentication flow");
         } else {
             auth->fail_count++;
             AUTH_LOG(DEBUG, "authentication failed");
-            auth->cb(auth->ctx, ZitiAuthImpossibleToAuthenticate,
-                     &(ziti_error){
+            legacy_report_failed(auth, &(ziti_error){
                          .err = ZITI_AUTHENTICATION_FAILED,
                          .code = resp->status,
                          .message = "authentication failed",
@@ -414,8 +659,8 @@ static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_obj
             free_ziti_api_session_ptr(session);
             free_ziti_api_session_ptr(auth->session);
             auth->session = NULL;
-            auth->cb(auth->ctx, ZitiAuthImpossibleToAuthenticate,
-                     &(ziti_error){
+            legacy_forget_pair(auth);
+            legacy_report_failed(auth, &(ziti_error){
                          .err = ZITI_AUTHENTICATION_FAILED,
                          .code = "EXPIRED_API_SESSION",
                          .message = "controller issued an expired api session",
@@ -429,24 +674,43 @@ static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_obj
             ziti_api_session *old_session = auth->session;
             auth->session = session;
 
+            const bool replaced = old_session != NULL && strcmp(old_session->id, session->id) != 0;
+            if (replaced) {
+                legacy_forget_pair(auth); // the pair was for the session that is gone
+            }
             const ziti_auth_query_mfa *ziti_mfa = get_mfa(session);
             if (ziti_mfa) {
                 AUTH_LOG(DEBUG, "received api session with pending MFA query type[%s] provider[%s]",
                          ziti_auth_query_types.name(ziti_mfa->type_id), ziti_mfa->provider);
+                // no session cert until the MFA is cleared. the client carries its requests one at a time, in the
+                // order they were made, so a request that is still waiting was made after the request of this answer
+                // (from the answer to another refresh): it is dropped, as its answer would complete the login. the
+                // refresh that clears the query asks again
+                legacy_cancel_cert_req(auth);
                 auth->cb(auth->ctx, ZitiAuthStatePartiallyAuthenticated, ziti_mfa);
             } else {
                 const ziti_auth_query_mfa *old_mfa = old_session ? get_mfa(old_session) : NULL;
-                if (old_session == NULL || strcmp(old_session->id, session->id) != 0 || old_mfa) {
+                // if new session or current session had pending MFA notify as fully authenticated
+                const bool fresh = old_session == NULL || replaced || old_mfa;
+                if (fresh) {
                     AUTH_LOG(DEBUG, "logged in successfully => api_session[%s]", auth->session->id);
                 } else {
                     AUTH_LOG(DEBUG, "refreshed api session[%s]", session->id);
                 }
                 // every refresh is reported, as the OIDC auth method does with its tokens: the context looks at the
                 // api session of the controller each time (it is how the controller asks to extend the identity cert)
-                ziti_credential_t cred;
-                zt_credential_from_legacy(auth->session, &cred);
-                auth->cb(auth->ctx, ZitiAuthStateFullyAuthenticated, &cred);
-                zt_credential_drop(&cred);
+                if (legacy_needs_cert(auth) && auth->cert_req == NULL) {
+                    // the identity has no cert: the session is delivered with the pair, when the answer is in, a
+                    // refresh that renews the pair included
+                    auth->cert_deliver = true;
+                    if (!legacy_request_cert(auth)) {
+                        auth->cert_deliver = false; // cannot ask: the session alone
+                        legacy_deliver(auth);
+                    }
+                } else if (auth->cert_req == NULL) {
+                    auth->cert_deliver = false;
+                    legacy_deliver(auth);
+                }
             }
             free_ziti_api_session_ptr(old_session);
             delay = refresh_delay(auth, auth->session);
@@ -455,7 +719,14 @@ static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_obj
 
     default:  // non-auth related error, usually means controller cannot be reached
         auth->fail_count++;
-        if (auth->session) {
+        if (auth->session && auth->cert_deliver && auth->cert_req == NULL) {
+            // the session was never delivered (a refresh dropped its cert request): it is tried again as a login
+            // would be, not at the refresh time of a session the receiver has
+            AUTH_LOG(WARN, "failed[%d] to refresh undelivered session: %d %s",
+                     auth->fail_count, resp->code, resp->status);
+            delay = next_backoff(&auth->fail_count, MAX_BACKOFF, BACKOFF_BASE_DELAY);
+            delay_type = "backoff";
+        } else if (auth->session) {
             AUTH_LOG(WARN, "failed[%d] to refresh session: %d %s", auth->fail_count, resp->code, resp->status);
             delay = refresh_delay(auth, auth->session);
         } else {
@@ -468,6 +739,7 @@ static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_obj
 
     AUTH_LOG(INFO, "%s in %" PRIu64 " s", delay_type, delay / 1000);
     uv_timer_start(&auth->timer, legacy_timer_cb, delay, 0);
+    legacy_wake_for_pair(auth);
 }
 
 static void legacy_refresh_session(struct legacy_auth_s *auth) {
@@ -488,6 +760,7 @@ void legacy_timer_cb(uv_timer_t *t) {
             AUTH_LOG(WARN, "session expired according to local clock");
             free_ziti_api_session_ptr(auth->session);
             auth->session = NULL;
+            legacy_forget_pair(auth);
         } else {
             legacy_refresh_session(auth);
             return;
@@ -496,8 +769,7 @@ void legacy_timer_cb(uv_timer_t *t) {
 
     if (cstr_is_empty(&auth->primary_jwt) && !auth->has_x509) {
         AUTH_LOG(ERROR, "no primary x509 or JWT credentials available for authentication");
-        auth->cb(auth->ctx, ZitiAuthImpossibleToAuthenticate,
-                 &(ziti_error){
+        legacy_report_failed(auth, &(ziti_error){
                      .err = ZITI_AUTHENTICATION_FAILED,
                      .code = 0,
                      .message = "no primary x509 or JWT credentials available for authentication",
