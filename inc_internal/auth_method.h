@@ -76,7 +76,12 @@ struct ziti_auth_method_s {
     void (*dump)(struct ziti_auth_method_s *self, int (*printer)(void *arg, const char *fmt, ...), void *ctx);
 };
 
-ziti_auth_method_t *new_legacy_auth(uv_loop_t *l, const char *url, tls_context *tls, bool x509);
+// The method logs in at the first base URL of the edge client API `api`, with the API's path, and the context moves it
+// with set_endpoint. It makes its own TLS context, trusting `ca` (PEM or a file path; NULL or empty: the system CA
+// store), and presents the identity there, whatever the ziti context presents. NULL if `api` has no base URL or the
+// CA does not load. `identity` is lent and read live, it has to outlive the method: with a key the method logs in with
+// the cert (decided here).
+ziti_auth_method_t *new_legacy_auth(uv_loop_t *l, const api_path *api, const char *ca, const zt_x509 *identity);
 ziti_auth_method_t *new_oidc_auth(uv_loop_t *l, const api_path *api, const char* ca, zt_x509 *x509);
 
 #ifdef __cplusplus

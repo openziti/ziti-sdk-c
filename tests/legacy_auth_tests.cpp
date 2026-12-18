@@ -92,6 +92,12 @@ namespace {
         enum class defect_t { none, empty_token, no_token, no_id };
         std::atomic<defect_t> defect{defect_t::none};
 
+        // the apiBaseUrls it reports for the edge client API, as a JSON array (empty: none); set before the context runs
+        std::string edge_base_urls;
+
+        // it reports the edge client API (v1) among its API versions; set before the context runs
+        bool report_edge_api = true;
+
         // the requests whose path ends with `suffix`
         int count(const std::string &suffix) const { return server_.count(suffix); }
 
@@ -104,7 +110,12 @@ namespace {
             if (ends_with(path, "/version")) {
                 return json_response("200 OK", R"({"data":{"version":"v0.0.0-fake","revision":"fake","buildDate":"never",)"
                                       R"("runtimeVersion":"fake","capabilities":[],"buildFlags":[],)"
-                                      R"("apiVersions":{"edge":{"v1":{"path":"/edge/client/v1"}}}},"meta":{}})");
+                                      R"("apiVersions":{)" +
+                                      (report_edge_api ? R"("edge":{"v1":{"path":"/edge/client/v1")" +
+                                                         (edge_base_urls.empty() ? "" : R"(,"apiBaseUrls":)" + edge_base_urls) +
+                                                         "}}"
+                                                       : std::string()) +
+                                      R"(}},"meta":{}})");
             }
             if (ends_with(path, "/authenticate")) {
                 if (stall_authentications.fetch_sub(1) > 0) {
@@ -261,6 +272,39 @@ TEST_CASE("legacy-auth-healthy-session", "[legacy-auth][GH-1163]") {
 
     CHECK(ctrl.authenticate_count.load() == 1);
     CHECK(run.auth_failed == 0);
+}
+
+// the login goes to the edge client API at the path the controller reports, not to the root of the controller, which
+// only works while the controller still maps unprefixed paths to that API
+TEST_CASE("legacy-auth-logs-in-at-the-path-of-the-edge-client-api", "[legacy-auth]") {
+    FakeLegacyController ctrl(0, 1800);
+    auto run = run_context(ctrl.url(), 3000);
+
+    CHECK(run.auth_failed == 0);
+    CHECK(ctrl.count("/edge/client/v1/authenticate") == 1);
+    CHECK(ctrl.count("/authenticate") == 1);
+}
+
+// the address the controller advertises is not one the context can reach (NAT, a port mapping, a load balancer): the
+// login goes where the context reached the controller, as every other request does
+TEST_CASE("legacy-auth-logs-in-where-the-context-reached-the-controller", "[legacy-auth]") {
+    FakeLegacyController ctrl(0, 1800);
+    ctrl.edge_base_urls = R"(["http://127.0.0.1:1/edge/client/v1"])";
+    auto run = run_context(ctrl.url(), 3000);
+
+    CHECK(run.auth_failed == 0);
+    CHECK(ctrl.count("/edge/client/v1/authenticate") == 1);
+}
+
+// a controller that does not report the edge client API serves it at the standard path: the login goes there
+TEST_CASE("legacy-auth-logs-in-at-the-standard-path-when-the-controller-reports-none", "[legacy-auth]") {
+    FakeLegacyController ctrl(0, 1800);
+    ctrl.report_edge_api = false;
+    auto run = run_context(ctrl.url(), 3000);
+
+    CHECK(run.auth_failed == 0);
+    CHECK(ctrl.count("/edge/client/v1/authenticate") == 1);
+    CHECK(ctrl.count("/authenticate") == 1);
 }
 
 // the controller's clock is a day behind ours: its sessions look expired here, they are not,

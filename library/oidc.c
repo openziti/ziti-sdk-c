@@ -95,7 +95,6 @@ static uint64_t oidc_refresh_delay(oidc_client_t *clt);
 
 #define OIDC_AUTH_FROM_API(s) container_of((s), oidc_client_t, api)
 
-static cstr internal_oidc_path(const char *base, const char *path);
 static void oidc_auth_config_cb(oidc_client_t *clt, int status, const char *err);
 static void oidc_auth_token_cb(oidc_client_t *clt, enum oidc_status status, const void *data);
 static int oidc_auth_start(ziti_auth_method_t *self, auth_state_cb cb, void *ctx);
@@ -410,7 +409,7 @@ static bool oidc_failover(oidc_client_t *clt) {
         return false;
     }
 
-    cstr url = internal_oidc_path(next, "/oidc");
+    cstr url = ziti_api_url(next, "/oidc");
     bool moved = false;
     if (!cstr_equals(&clt->provider_url, cstr_str(&url))) {
         cstr previous = cstr_from(cstr_str(&clt->provider_url));
@@ -1231,32 +1230,12 @@ ziti_auth_method_t *new_oidc_auth(uv_loop_t *l, const api_path *api, const char 
     if (clt->x509 && clt->x509->cert != NULL) {
         clt->tls->set_own_cert(clt->tls, clt->x509->key, clt->x509->cert);
     }
-    cstr oidc_url = internal_oidc_path(u, api->path);
+    cstr oidc_url = ziti_api_url(u, api->path);
     oidc_client_init(l, clt, cstr_str(&oidc_url), clt->tls);
     cstr_drop(&oidc_url);
     return &clt->api;
 }
 
-static cstr internal_oidc_path(const char *base, const char *path) {
-    struct tlsuv_url_s base_url = {};
-    tlsuv_parse_url(&base_url, base);
-
-    cstr result = cstr_from_fmt("%.*s://%.*s",
-        (int)base_url.scheme_len, base_url.scheme,
-        (int)base_url.hostname_len, base_url.hostname);
-    if (base_url.port) {
-        cstr_append_fmt(&result, ":%d", base_url.port);
-    }
-
-    // older controllers did not have path in the base URL
-    if (base_url.path) {
-        cstr_append_n(&result, base_url.path, (isize)base_url.path_len);
-    } else if (path) {
-        cstr_append(&result, path);
-    }
-
-    return result;
-}
 
 static int oidc_auth_set_ca(ziti_auth_method_t *self, const char *ca) {
     oidc_client_t *clt = OIDC_AUTH_FROM_API(self);
@@ -1285,7 +1264,7 @@ static int oidc_auth_set_endpoint(ziti_auth_method_t *self, const api_path *api)
     clt->cur_url = model_list_iterator(&clt->urls);
     u = model_list_it_element(clt->cur_url);
 
-    cstr oidc_url = internal_oidc_path(u, api->path);
+    cstr oidc_url = ziti_api_url(u, api->path);
     oidc_client_set_cfg(clt, cstr_str(&oidc_url));
     cstr_drop(&oidc_url);
 
@@ -1564,7 +1543,7 @@ static void oidc_auth_config_cb(oidc_client_t *clt, int status, const char *err)
              prev_url, status, err);
 
     const char *u = model_list_it_element(clt->cur_url);
-    cstr oidc_url = internal_oidc_path(u, "/oidc");
+    cstr oidc_url = ziti_api_url(u, "/oidc");
     ZITI_LOG(DEBUG, "trying next url[%s]", cstr_str(&oidc_url));
     oidc_client_set_cfg(clt, cstr_str(&oidc_url));
     oidc_client_configure(clt, oidc_auth_config_cb);

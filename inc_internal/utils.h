@@ -91,6 +91,10 @@ bool version_at_least(const char *ver, int major, int minor, int patch);
 
 int lt_zero(int v);
 
+// the URL of an API: the scheme, host and port of `base`, then the path of `base`, or `path` when `base` has none
+// (older controllers did not put the path in the base URL)
+cstr ziti_api_url(const char *base, const char *path);
+
 typedef const char *(*fmt_error_t)(int);
 
 typedef int *(*cond_error_t)(int);

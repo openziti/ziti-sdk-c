@@ -2664,6 +2664,9 @@ static void ztx_set_auth_failover(ziti_context ztx) {
     ztx->auth_method->set_failover(ztx->auth_method, ztx_next_auth_url, ztx);
 }
 
+// where a controller serves the edge client API (v1) when it does not say
+#define EDGE_CLIENT_API_PATH "/edge/client/v1"
+
 static void version_pre_auth_cb(const ziti_ctrl_version *version, const ziti_error *err, void *ctx) {
     ziti_context ztx = ctx;
     ztx->pre_auth_pending = false;
@@ -2681,6 +2684,15 @@ static void version_pre_auth_cb(const ziti_ctrl_version *version, const ziti_err
         ZTX_LOG(WARN, "controller reported OIDC_AUTH capability without OIDC API version");
         use_oidc = false;
     }
+    // legacy logs in at the path of the edge client API, where the context reached the controller, as the controller
+    // client does: the address the controller advertises may be one the context cannot reach (NAT, a port mapping, a
+    // load balancer). A controller that reports no path serves the API at the standard one
+    const api_path *edge_path = version->api_versions ? model_map_get(&version->api_versions->edge, "v1") : NULL;
+    model_string ctrl_url[] = {ziti_get_controller(ztx), NULL};
+    api_path legacy_path = {
+            .path = edge_path && edge_path->path ? edge_path->path : EDGE_CLIENT_API_PATH,
+            .base_urls = ctrl_url,
+    };
 
     ZTX_LOG(INFO, "using %s authentication method", use_oidc ? "OIDC" : "Legacy");
     enum AuthenticationMethod m = use_oidc ? OIDC : LEGACY;
@@ -2696,13 +2708,14 @@ static void version_pre_auth_cb(const ziti_ctrl_version *version, const ziti_err
     ziti_ctrl_set_legacy(ztx_get_controller(ztx), !use_oidc);
 
     if (!ztx->auth_method) {
+        // id.ca may be a ref ("pem:..."/"file:...") for identities enrolled by
+        // other tools (e.g. the Go CLI). Resolve it the same way load_tls() does,
+        // otherwise tlsuv treats the "pem:" prefix as PEM and drops the first
+        // certificate, leaving the method with an empty trust store.
+        const char *auth_ca = NULL;
+        parse_ref(ztx->config.id.ca, &auth_ca);
         if (use_oidc) {
-            // id.ca may be a ref ("pem:..."/"file:...") for identities enrolled by
-            // other tools (e.g. the Go CLI). Resolve it the same way load_tls() does,
-            // otherwise tlsuv treats the "pem:" prefix as PEM and drops the first
-            // certificate, leaving the OIDC client with an empty trust store.
-            const char *oidc_ca = NULL;
-            parse_ref(ztx->config.id.ca, &oidc_ca);
+            const char *oidc_ca = auth_ca;
             if (oidc_ca == NULL) {
                 oidc_ca = "";
             }
@@ -2715,8 +2728,13 @@ static void version_pre_auth_cb(const ziti_ctrl_version *version, const ziti_err
             }
             ztx_set_auth_failover(ztx);
         } else {
-            ztx->auth_method = new_legacy_auth(ztx->loop, ziti_get_controller(ztx), ztx->tlsCtx,
-                                               ztx->id_creds.key != NULL);
+            ztx->auth_method = new_legacy_auth(ztx->loop, &legacy_path, auth_ca, &ztx->id_creds);
+            if (ztx->auth_method == NULL) {
+                // retrying cannot help: the CA is the same one every time
+                ZTX_LOG(ERROR, "failed to create legacy authentication method");
+                update_ctrl_status(ztx, ZITI_INVALID_CONFIG, ziti_errorstr(ZITI_INVALID_CONFIG));
+                return;
+            }
         }
 
         // can't start authentication without credentials
@@ -2729,13 +2747,15 @@ static void version_pre_auth_cb(const ziti_ctrl_version *version, const ziti_err
         ztx->auth_method->start(ztx->auth_method, ztx_auth_state_cb, ztx);
 
     } else if (ztx->auth_method->set_endpoint) {
-        // OIDC endpoint may have changed
-        // force refresh with the new endpoint
-        ztx->auth_method->set_endpoint(ztx->auth_method, oidc_path);
-        int rc = ztx->auth_method->force_refresh(ztx->auth_method);
-        // UV_EAGAIN: no login to refresh yet; the external login, or the configuration set_endpoint started, starts it
-        if (rc != 0 && rc != UV_EAGAIN) {
-            ZTX_LOG(WARN, "forced session refresh did not start: %d/%s", rc, uv_strerror(rc));
+        // the endpoint may have changed
+        ztx->auth_method->set_endpoint(ztx->auth_method, use_oidc ? oidc_path : &legacy_path);
+        if (use_oidc) {
+            // force refresh with the new endpoint
+            int rc = ztx->auth_method->force_refresh(ztx->auth_method);
+            // UV_EAGAIN: no login to refresh yet; the external login, or the configuration set_endpoint started, starts it
+            if (rc != 0 && rc != UV_EAGAIN) {
+                ZTX_LOG(WARN, "forced session refresh did not start: %d/%s", rc, uv_strerror(rc));
+            }
         }
     }
 

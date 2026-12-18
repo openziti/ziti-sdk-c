@@ -38,12 +38,19 @@ struct legacy_auth_s {
     tlsuv_http_t http;
     uv_timer_t timer;
     ziti_api_session *session;
-    
+
+    cstr url;                         // where the method logs in: the base URL of the edge client API, with its path
+    // the identity credentials, lent by whoever made the method and read live: the method presents them
+    const zt_x509 *identity;
+    // the method's own TLS context: it presents the identity's credentials, whatever the ziti context presents
+    tls_context *tls;
+    zt_x509 own;                      // the identity credentials last set on tls (borrowed)
     bool has_x509;
     cstr primary_jwt;
     
     int fail_count;
     bool refreshing;
+    int closing;                      // the handles still to close before the method is freed
 };
 
 static const char *AUTH_QUERY_TYPE_MFA = "MFA";
@@ -55,6 +62,8 @@ static int legacy_auth_stop(ziti_auth_method_t *self);
 static int legacy_auth_refresh(ziti_auth_method_t *self);
 static void legacy_auth_free(ziti_auth_method_t *self);
 static int legacy_auth_totp(ziti_auth_method_t *self, const char *code, auth_mfa_cb cb);
+static int legacy_auth_set_endpoint(ziti_auth_method_t *self, const api_path *api);
+static int legacy_auth_set_ca(ziti_auth_method_t *self, const char *ca);
 static const ziti_auth_query_mfa* get_mfa(ziti_api_session *session);
 static uint64_t refresh_delay(struct legacy_auth_s *auth, ziti_api_session *);
 static bool session_is_expired(struct legacy_auth_s *auth, ziti_api_session *session);
@@ -68,6 +77,28 @@ static void free_body_cb(tlsuv_http_req_t *req, char *body, ssize_t len) {
 static void legacy_timer_cb(uv_timer_t *t);
 static void legacy_refresh_session(struct legacy_auth_s *auth);
 
+// the method's connections present the identity's credentials: a cert login needs them. They are set again when the
+// identity has others (a renewed cert), as the one they replace may be freed, and before every cert login, as a new
+// cert may have the address of the old one. Not on every request: setting a cert is not free (win32crypto writes the
+// key to the user key store)
+static void legacy_present_identity(struct legacy_auth_s *auth, bool login) {
+    tlsuv_private_key_t key = auth->identity ? auth->identity->key : NULL;
+    tlsuv_certificate_t cert = auth->identity ? auth->identity->cert : NULL;
+    if (key == auth->own.key && cert == auth->own.cert && !(login && key != NULL)) {
+        return;
+    }
+    // no cert with a key: the cert is held with the key
+    if (auth->tls->set_own_cert(auth->tls, key, cert) != 0) {
+        AUTH_LOG(WARN, "failed to set the identity credentials");
+    }
+    auth->own = (zt_x509){.key = key, .cert = cert};
+}
+
+// the first base URL of the API, NULL if there is none
+static const char *legacy_api_base(const api_path *api) {
+    return api != NULL && api->base_urls != NULL ? api->base_urls[0] : NULL;
+}
+
 #define LEGACY_AUTH_INIT()          \
     (ziti_auth_method_t) {          \
         .kind = LEGACY,             \
@@ -78,15 +109,37 @@ static void legacy_refresh_session(struct legacy_auth_s *auth);
         .stop = legacy_auth_stop,   \
         .free = legacy_auth_free,   \
         .submit_mfa = legacy_auth_totp, \
+        .set_endpoint = legacy_auth_set_endpoint, \
+        .set_ca = legacy_auth_set_ca, \
         .dump = legacy_auth_dump,   \
     }
 
-ziti_auth_method_t *new_legacy_auth(uv_loop_t *loop, const char *url, tls_context *tls, bool x509) {
+ziti_auth_method_t *new_legacy_auth(uv_loop_t *loop, const api_path *api, const char *ca, const zt_x509 *identity) {
+    const char *base = legacy_api_base(api);
+    if (base == NULL) {
+        ZITI_LOG(ERROR, "legacy_auth: no base URL for the edge client API");
+        return NULL;
+    }
+    tls_context *tls = default_tls_context();
+    // no CA: the system CA store, as for the context's own TLS context
+    if (ca != NULL && *ca != '\0' && tls->set_ca_bundle(tls, ca, strlen(ca)) != 0) {
+        ZITI_LOG(ERROR, "legacy_auth: failed to load CA bundle");
+        tls->free_ctx(tls);
+        return NULL;
+    }
+    if (tls->allow_partial_chain) {
+        tls->allow_partial_chain(tls, true);
+    }
+
     struct legacy_auth_s *auth = calloc(1, sizeof(*auth));
     auth->api = LEGACY_AUTH_INIT();
-    auth->has_x509 = x509;
+    auth->identity = identity;
+    auth->tls = tls;
+    // logging in with the cert is decided here: an identity that gets its key later (enrollment) keeps the login it had
+    auth->has_x509 = identity != NULL && identity->key != NULL;
+    auth->url = ziti_api_url(base, api->path);
 
-    tlsuv_http_init(loop, &auth->http, url);
+    tlsuv_http_init(loop, &auth->http, cstr_str(&auth->url));
     tlsuv_http_connect_timeout(&auth->http, LEGACY_AUTH_CONNECT_TIMEOUT);
     tlsuv_http_request_timeout(&auth->http, LEGACY_AUTH_REQUEST_TIMEOUT);
     tlsuv_http_set_ssl(&auth->http, tls);
@@ -147,6 +200,7 @@ static void legacy_auth_dump(ziti_auth_method_t *self, int (*printer)(void *arg,
 
     printer(ctx, "\tauth_method[Legacy]\n");
     printer(ctx, "\ttype[%s]\n", auth->has_x509 ? "x509" : "ext-jwt");
+    printer(ctx, "\turl[%s]\n", cstr_str(&auth->url));
 
     if (auth->session) {
         printer(ctx, "\tsession_id[%s]\n", auth->session->id ? auth->session->id : "");
@@ -190,9 +244,50 @@ int legacy_auth_stop(ziti_auth_method_t *self) {
     return ZITI_OK;
 }
 
-static void close_cb(uv_timer_t *t) {
-    struct legacy_auth_s *auth = container_of(t, struct legacy_auth_s, timer);
+// the context moves the method to another address of the controller: a session it has is good there too
+static int legacy_auth_set_endpoint(ziti_auth_method_t *self, const api_path *api) {
+    struct legacy_auth_s *auth = container_of(self, struct legacy_auth_s, api);
+    const char *base = legacy_api_base(api);
+    if (base == NULL) {
+        return UV_EINVAL;
+    }
+    cstr url = ziti_api_url(base, api->path);
+    if (cstr_equals(&url, cstr_str(&auth->url))) {
+        cstr_drop(&url);
+        return 0;
+    }
+    int rc = tlsuv_http_set_url(&auth->http, cstr_str(&url));
+    if (rc != 0) {
+        AUTH_LOG(WARN, "cannot move to %s: %d", cstr_str(&url), rc);
+        cstr_drop(&url);
+        return rc;
+    }
+    AUTH_LOG(INFO, "moved to %s", cstr_str(&url));
+    cstr_drop(&auth->url);
+    auth->url = url;
+    return 0;
+}
+
+static int legacy_auth_set_ca(ziti_auth_method_t *self, const char *ca) {
+    struct legacy_auth_s *auth = container_of(self, struct legacy_auth_s, api);
+    return auth->tls->set_ca_bundle(auth->tls, ca, strlen(ca));
+}
+
+// the TLS context goes after the HTTP client that uses it
+static void legacy_closed(struct legacy_auth_s *auth) {
+    if (--auth->closing > 0) {
+        return;
+    }
+    auth->tls->free_ctx(auth->tls);
     free(auth);
+}
+
+static void close_cb(uv_timer_t *t) {
+    legacy_closed(container_of(t, struct legacy_auth_s, timer));
+}
+
+static void http_close_cb(tlsuv_http_t *h) {
+    legacy_closed(container_of(h, struct legacy_auth_s, http));
 }
 
 void legacy_auth_free(ziti_auth_method_t *self) {
@@ -200,9 +295,13 @@ void legacy_auth_free(ziti_auth_method_t *self) {
     free_ziti_api_session_ptr(auth->session);
     auth->session = NULL;
     cstr_drop(&auth->primary_jwt);
+    cstr_drop(&auth->url);
 
+    auth->closing = 2;
     uv_close((uv_handle_t *)&auth->timer, (uv_close_cb)close_cb);
-    tlsuv_http_close(&auth->http, NULL);
+    if (tlsuv_http_close(&auth->http, http_close_cb) != 0) {
+        legacy_closed(auth);
+    }
 }
 
 static void legacy_totp_cb(tlsuv_http_resp_t *resp, const char *err, json_object *body, void *ctx) {
@@ -258,6 +357,7 @@ static int legacy_auth_totp(ziti_auth_method_t *self, const char *code, auth_mfa
     ziti_mfa_code_req code_req = {.code = code};
     char *code_json = ziti_mfa_code_req_to_json(&code_req, MODEL_JSON_COMPACT, &body_len);
 
+    legacy_present_identity(auth, false);
     tlsuv_http_req_t *req = ziti_json_request(&auth->http, "POST", "/authenticate/mfa", legacy_totp_cb, auth);
     tlsuv_http_req_header(req, HTTP_ZT_SESSION, auth->session ? auth->session->token : NULL);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
@@ -373,6 +473,7 @@ static void legacy_session_cb(tlsuv_http_resp_t *resp, const char *err, json_obj
 static void legacy_refresh_session(struct legacy_auth_s *auth) {
     AUTH_LOG(DEBUG, "refreshing session[%s]", auth->session->id);
     auth->refreshing = true;
+    legacy_present_identity(auth, false);
     tlsuv_http_req_t *req = ziti_json_request(&auth->http, "GET", "/current-api-session", legacy_session_cb, auth);
     tlsuv_http_req_header(req, HTTP_ZT_SESSION, auth->session->token);
 }
@@ -420,6 +521,7 @@ void legacy_timer_cb(uv_timer_t *t) {
     size_t body_len;
     char *body = ziti_auth_req_to_json(&authreq, 0, &body_len);
 
+    legacy_present_identity(auth, auth->has_x509);
     tlsuv_http_req_t *req = ziti_json_request(&auth->http, "POST", "/authenticate", legacy_session_cb, auth);
 
     if (auth->has_x509) {
