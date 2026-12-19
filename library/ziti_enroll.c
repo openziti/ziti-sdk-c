@@ -60,8 +60,13 @@ int verify_controller_jwt(const struct tlsuv_certificate_s *cert, void *ctx) {
     ZITI_LOG(DEBUG, "verifying JWT signature");
 
     struct ziti_enroll_req *er = ctx;
+    return verify_enrollment_jwt(cert, er->jwt_header.alg, er->opts.token, er->sig, er->sig_len);
+}
+
+int verify_enrollment_jwt(const struct tlsuv_certificate_s *cert, jwt_sig_method alg,
+                          const char *token, const char *sig, size_t sig_len) {
     enum hash_algo md;
-    switch (er->jwt_header.alg) {
+    switch (alg) {
         case jwt_sig_method_RS256:
         case jwt_sig_method_ES256:
             md = hash_SHA256;
@@ -72,6 +77,12 @@ int verify_controller_jwt(const struct tlsuv_certificate_s *cert, void *ctx) {
         case jwt_sig_method_ES512:
             md = hash_SHA512;
             break;
+        case jwt_sig_method_ML_DSA_44:
+        case jwt_sig_method_ML_DSA_65:
+        case jwt_sig_method_ML_DSA_87:
+            // RFC 9964: pure ML-DSA over the signing input, no pre-hash
+            md = hash_NONE;
+            break;
         case jwt_sig_method_Unknown:
         default:
             ZITI_LOG(ERROR, "unsupported signature algo");
@@ -80,15 +91,13 @@ int verify_controller_jwt(const struct tlsuv_certificate_s *cert, void *ctx) {
 
     // find second dot to get the signing input portion of the JWT
     // should never fail here since we already parsed the JWT
-    const char *dot = strchr(er->opts.token, '.');
+    const char *dot = strchr(token, '.');
     if (dot == NULL || (dot = strchr(dot + 1, '.')) == NULL) {
         ZITI_LOG(ERROR, "invalid JWT format");
         return -1;
     }
 
-    int rc = cert->verify(cert, md, er->opts.token,
-                          dot - er->opts.token,
-                          er->sig, er->sig_len);
+    int rc = cert->verify(cert, md, token, dot - token, sig, sig_len);
     if (rc != 0) {
         ZITI_LOG(ERROR, "failed to verify JWT signature");
     }
