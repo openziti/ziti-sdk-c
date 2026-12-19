@@ -213,3 +213,29 @@ TEST_CASE("json-request-keeps-the-status-of-a-complete-answer-that-is-not-json",
     CHECK(empty.code == 200);
     CHECK_FALSE(empty.ok);
 }
+
+// The controller writes its JSON with a newline after it (Go's json.Encoder), and the body can come in pieces (chunks,
+// TLS records): the object is whole once its closing brace is in, and what comes after it is not a second document
+// that replaces it. Here the newline is a chunk of its own, so it comes in a body callback of its own.
+TEST_CASE("json-request-keeps-the-json-when-the-trailing-newline-comes-apart", "[util][json_request]") {
+    FakeHttpServer server([](const std::string &, const std::string &) {
+        std::string obj = R"({"data":{"ok":true}})";
+        char size[16];
+        snprintf(size, sizeof(size), "%zx", obj.size());
+        return std::string("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                           "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n") +
+               size + "\r\n" + obj + "\r\n" +
+               "1\r\n\n\r\n" +
+               "0\r\n\r\n";
+    });
+    http_client c(server.url());
+
+    answer a;
+    ziti_json_request(&c.http, "GET", "/split", on_answer, &a);
+    run_loop_until(c.loop, [&] { return a.called; });
+
+    REQUIRE(a.called);
+    CHECK(a.code == 200);
+    CHECK(a.err.empty());
+    CHECK(a.ok);
+}
