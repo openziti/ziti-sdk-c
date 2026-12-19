@@ -299,3 +299,153 @@ TEST_CASE("credential-drop-leaves-a-borrowed-pair-alone", "[model][credentials]"
     key->free(key);
     tls->free_ctx(tls);
 }
+
+// base64url without padding, as JWS uses it
+static std::string b64url(const std::string &in) {
+    std::string out(4 * ((in.size() + 2) / 3) + 1, '\0');
+    int n = EVP_EncodeBlock((unsigned char *) out.data(), (const unsigned char *) in.data(), (int) in.size());
+    out.resize((size_t) n);
+    for (auto &c : out) {
+        if (c == '+') c = '-';
+        else if (c == '/') c = '_';
+    }
+    while (!out.empty() && out.back() == '=') out.pop_back();
+    return out;
+}
+
+static std::string jwtHeader(const std::string &alg) {
+    return b64url(R"({"alg":")" + alg + R"(","typ":"JWT"})");
+}
+
+static std::string jwtPayload(const std::string &subject) {
+    return b64url(R"({"iss":"https://ctrl.example:1280","sub":")" + subject + R"(","em":"ott","jti":"tok-1"})");
+}
+
+// an ML-DSA key with a self-signed certificate, and an enrollment JWT signed with it as RFC 9964 says:
+// pure ML-DSA (no pre-hash, empty context) over "<header>.<payload>"
+struct MldsaJwt {
+    std::string cert_pem;
+    std::string token;
+};
+
+static bool makeMldsaJwt(const std::string &alg, MldsaJwt &out) {
+    EVP_PKEY *key = EVP_PKEY_Q_keygen(nullptr, nullptr, alg.c_str());
+    if (key == nullptr) return false; // OpenSSL older than 3.5
+
+    X509 *x = X509_new();
+    X509_set_version(x, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x), 4243);
+    X509_gmtime_adj(X509_getm_notBefore(x), -60);
+    X509_gmtime_adj(X509_getm_notAfter(x), 3600);
+    X509_set_pubkey(x, key);
+    X509_NAME *name = X509_get_subject_name(x);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *) "mldsa-ctrl", -1, -1, 0);
+    X509_set_issuer_name(x, name);
+    X509_sign(x, key, nullptr);
+
+    BIO *bio = BIO_new(BIO_s_mem());
+    PEM_write_bio_X509(bio, x);
+    char *data = nullptr;
+    long len = BIO_get_mem_data(bio, &data);
+    out.cert_pem.assign(data, (size_t) len);
+    BIO_free(bio);
+    X509_free(x);
+
+    std::string input = jwtHeader(alg) + "." + jwtPayload("mldsa-test");
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    size_t sig_len = 0;
+    bool ok = EVP_DigestSignInit_ex(md, nullptr, nullptr, nullptr, nullptr, key, nullptr) == 1 &&
+              EVP_DigestSign(md, nullptr, &sig_len, (const unsigned char *) input.data(), input.size()) == 1;
+    std::string sig(sig_len, '\0');
+    ok = ok && EVP_DigestSign(md, (unsigned char *) sig.data(), &sig_len,
+                              (const unsigned char *) input.data(), input.size()) == 1;
+    sig.resize(sig_len);
+    EVP_MD_CTX_free(md);
+    EVP_PKEY_free(key);
+
+    out.token = input + "." + b64url(sig);
+    return ok;
+}
+
+TEST_CASE("enrollment jwt: ML-DSA alg names", "[model]") {
+    auto [name, alg] = GENERATE(table<std::string, jwt_sig_method>({
+        {"ML-DSA-44", jwt_sig_method_ML_DSA_44},
+        {"ML-DSA-65", jwt_sig_method_ML_DSA_65},
+        {"ML-DSA-87", jwt_sig_method_ML_DSA_87},
+    }));
+    CAPTURE(name);
+
+    std::string token = jwtHeader(name) + "." + jwtPayload("mldsa-test") + "." + b64url("sig");
+    ziti_enrollment_jwt_header zejh{};
+    ziti_enrollment_jwt zej{};
+    char *sig = nullptr;
+    size_t sig_len = 0;
+    REQUIRE(parse_enrollment_jwt(token.c_str(), &zejh, &zej, &sig, &sig_len) == 0);
+
+    CHECK(zejh.alg == alg);
+    CHECK_THAT(jwt_sig_methods.name(zejh.alg), Catch::Matchers::Equals(name));
+
+    free(sig);
+    free_ziti_enrollment_jwt(&zej);
+    free_ziti_enrollment_jwt_header(&zejh);
+}
+
+TEST_CASE("enrollment jwt: ML-DSA signature", "[model][crypto]") {
+    std::string alg = GENERATE("ML-DSA-44", "ML-DSA-65", "ML-DSA-87");
+    CAPTURE(alg);
+
+    MldsaJwt jwt;
+    if (!makeMldsaJwt(alg, jwt)) {
+        SKIP("the test's OpenSSL cannot sign with " << alg << ": " << OpenSSL_version(OPENSSL_VERSION));
+    }
+
+    // OpenSSL 3.5+ and Windows CNG verify ML-DSA; other backends may not have it, and must refuse it cleanly
+    tls_context *tls = default_tls_context();
+    std::string version = tls->version();
+    bool must_verify = version.rfind("OpenSSL", 0) == 0 || version.rfind("win32crypto", 0) == 0;
+    tlsuv_certificate_t cert = nullptr;
+    int load_rc = tls->load_cert(&cert, jwt.cert_pem.c_str(), jwt.cert_pem.size());
+    if (load_rc != 0 && !must_verify) {
+        tls->free_ctx(tls);
+        SKIP("no ML-DSA certificates in " << version);
+    }
+    REQUIRE(load_rc == 0);
+
+    ziti_enrollment_jwt_header zejh{};
+    ziti_enrollment_jwt zej{};
+    char *sig = nullptr;
+    size_t sig_len = 0;
+    REQUIRE(parse_enrollment_jwt(jwt.token.c_str(), &zejh, &zej, &sig, &sig_len) == 0);
+
+    int rc = verify_enrollment_jwt(cert, zejh.alg, jwt.token.c_str(), sig, sig_len);
+    if (rc != 0 && !must_verify) {
+        free(sig);
+        free_ziti_enrollment_jwt(&zej);
+        free_ziti_enrollment_jwt_header(&zejh);
+        cert->free(cert);
+        tls->free_ctx(tls);
+        SKIP("no ML-DSA verify in " << version);
+    }
+    CHECK(rc == 0);
+
+    SECTION("a changed payload does not verify") {
+        // the signature of the original token over a different signing input
+        std::string forged = jwtHeader(alg) + "." + jwtPayload("someone-else") + jwt.token.substr(jwt.token.rfind('.'));
+        CHECK(verify_enrollment_jwt(cert, zejh.alg, forged.c_str(), sig, sig_len) != 0);
+    }
+
+    SECTION("a changed signature does not verify") {
+        sig[sig_len / 2] ^= 0x01;
+        CHECK(verify_enrollment_jwt(cert, zejh.alg, jwt.token.c_str(), sig, sig_len) != 0);
+    }
+
+    SECTION("the signature does not verify under a pre-hash algorithm") {
+        CHECK(verify_enrollment_jwt(cert, jwt_sig_method_ES256, jwt.token.c_str(), sig, sig_len) != 0);
+    }
+
+    free(sig);
+    free_ziti_enrollment_jwt(&zej);
+    free_ziti_enrollment_jwt_header(&zejh);
+    cert->free(cert);
+    tls->free_ctx(tls);
+}
