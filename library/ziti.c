@@ -1266,13 +1266,6 @@ void ziti_dump(ziti_context ztx, int (*printer)(void *arg, const char *fmt, ...)
         printer(ctx, "No Session found\n");
     }
 
-    if (ztx->session_creds.cert) {
-        const char *cert_text = ztx->session_creds.cert->get_text(ztx->session_creds.cert);
-        printer(ctx, "\nSession Cert: ====\n");
-        printer(ctx, "%s", cert_text);
-        printer(ctx, "====\n");
-    }
-
     if (ztx->session_x509.cert) {
         const char *cert_text = ztx->session_x509.cert->get_text(ztx->session_x509.cert);
         printer(ctx, "\nPresented Cert: ====\n");
@@ -3118,10 +3111,6 @@ static void api_session_cb(ziti_api_session *api_sess, const ziti_error *err, vo
             ztx_posture_notify_mfa(ztx);
         } else if (code_given) {
             ztx_posture_notify_mfa(ztx);
-        }
-
-        if (ztx->id_creds.cert == NULL && (changed || ztx->session_creds.cert == NULL)) {
-            ztx_request_session_cert(ztx);
         }
 
         ziti_services_refresh(ztx, true);

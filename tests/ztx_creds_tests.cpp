@@ -262,13 +262,6 @@ struct SetOwnCertSpy {
     }
 };
 
-// a session cert the context asked for through the controller (main's way): the context owns it
-void giveControllerSessionCert(CredsCtx &c) {
-    zt_x509 session = makePair(c.ztx.channel_tls, "controller-session");
-    c.ztx.session_creds.key = session.key;
-    c.ztx.session_creds.cert = session.cert;
-    REQUIRE(ztx_set_channel_cert(&c.ztx, session.key, session.cert) == 0);
-}
 } // namespace
 
 // a key whose cert is kept with it (a pkcs11 key with the cert on the token): the identity config has no cert, and the
@@ -291,49 +284,6 @@ TEST_CASE("ztx-clear-presents-the-identity-key-when-its-cert-is-held-with-it", "
     c.ztx.id_creds = {};
 }
 
-// until the OIDC method delivers a cert of its own, the context asks the controller for a session cert of an identity
-// without one: a chain that carries no cert (an OIDC token) leaves that cert alone
-TEST_CASE("ztx-a-chain-without-a-cert-leaves-a-controller-session-cert-alone", "[ztx-creds]") {
-    CredsCtx c;
-    giveControllerSessionCert(c);
-    tlsuv_certificate_t controller_cert = c.ztx.session_creds.cert;
-
-    ziti_credential_t token{};
-    token.type = ZITI_CRED_TYPE_JWT;
-    ztx_present_chain(&c.ztx, &token);
-
-    CHECK(c.ztx.session_creds.cert == controller_cert);
-    CHECK(c.ztx.session_x509.cert == nullptr);
-
-    ztx_clear_creds(&c.ztx); // frees the controller's cert, the context's own
-    CHECK(c.ztx.session_creds.cert == nullptr);
-    dropPair(c.identity);
-    c.ztx.id_creds = {};
-}
-
-TEST_CASE("ztx-a-chain-with-a-cert-replaces-a-controller-session-cert", "[ztx-creds]") {
-    CredsCtx c;
-    giveControllerSessionCert(c);
-    zt_x509 pair = makePair(c.ztx.tlsCtx, "method-session");
-
-    ziti_credential_t cert{};
-    REQUIRE(zt_credential_from_x509(pair.key, pair.cert, &cert) == 0);
-    ziti_credential_t token{};
-    token.type = ZITI_CRED_TYPE_JWT;
-    token.next = &cert;
-    ztx_present_chain(&c.ztx, &token);
-
-    CHECK(c.ztx.session_creds.key == nullptr); // freed: the method's pair takes its place
-    CHECK(c.ztx.session_creds.cert == nullptr);
-    CHECK(c.ztx.session_x509.key == pair.key);
-    CHECK(c.ztx.session_x509.cert == pair.cert);
-
-    ztx_clear_creds(&c.ztx);
-    dropPair(pair);
-    dropPair(c.identity);
-    c.ztx.id_creds = {};
-}
-
 TEST_CASE("ztx-a-chain-without-a-cert-clears-a-presented-pair", "[ztx-creds]") {
     CredsCtx c;
     zt_x509 pair = makePair(c.ztx.tlsCtx, "method-session");
@@ -345,31 +295,12 @@ TEST_CASE("ztx-a-chain-without-a-cert-clears-a-presented-pair", "[ztx-creds]") {
     ztx_present_chain(&c.ztx, &token);
     REQUIRE(c.ztx.session_x509.cert == pair.cert);
 
-    // a method that delivers no cert any more (a switch to OIDC): the pair is not presented after the callback
+    // a method that delivers no cert any more (a switch to one with none to give): the pair is not presented after the
+    // callback
     token.next = nullptr;
     ztx_present_chain(&c.ztx, &token);
     CHECK(c.ztx.session_x509.cert == nullptr);
 
-    dropPair(pair);
-    dropPair(c.identity);
-    c.ztx.id_creds = {};
-}
-
-// a method that delivers a pair: the context asks the controller for none of its own
-TEST_CASE("ztx-asks-no-controller-session-cert-while-a-pair-is-presented", "[ztx-creds]") {
-    CredsCtx c;
-    zt_x509 pair = makePair(c.ztx.tlsCtx, "method-session");
-    REQUIRE(ztx_install_creds(&c.ztx, &pair));
-    ziti_identity identity{};
-    identity.id = (char *) "test-identity";
-    c.ztx.identity_data = (ziti_identity_data *) &identity;
-    c.ztx.auth_state = ZitiAuthStateFullyAuthenticated;
-
-    ztx_request_session_cert(&c.ztx);
-    CHECK(c.ztx.session_creds.key == nullptr); // no key made, nothing asked
-
-    c.ztx.identity_data = nullptr;
-    ztx_clear_creds(&c.ztx);
     dropPair(pair);
     dropPair(c.identity);
     c.ztx.id_creds = {};

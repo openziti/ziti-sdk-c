@@ -1258,27 +1258,6 @@ void ziti_ctrl_verify_extend_cert_authenticator(ziti_controller *ctrl, const cha
     ctrl_req_body(req, body, body_len);
 }
 
-void ziti_ctrl_create_api_certificate(ziti_controller *ctrl, const char *csr_pem,
-                                      void(*cb)(ziti_create_api_cert_resp *, const ziti_error *, void *), void *ctx) {
-
-    if(!verify_api_session(ctrl, (ctrl_resp_cb_t) cb, ctx)) return;
-
-    struct ctrl_resp *resp = MAKE_RESP(ctrl, cb, ziti_create_api_cert_resp_ptr_from_json, ctx);
-
-    const char *path = "/current-api-session/certificates";
-
-    ziti_create_api_cert_req cert_req = {
-            .client_cert_csr = (char*)csr_pem
-    };
-
-    size_t body_len;
-    char *body = ziti_create_api_cert_req_to_json(&cert_req, 0, &body_len);
-
-    tlsuv_http_req_t *req = start_request(ctrl->client, "POST", path, ctrl_resp_cb, resp);
-    tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
-    ctrl_req_body(req, body, body_len);
-}
-
 static struct ctrl_resp *prepare_resp(ziti_controller *ctrl, ctrl_resp_cb_t cb, body_parse_fn parser, void *ctx) {
     struct ctrl_resp *resp = calloc(1, sizeof(struct ctrl_resp));
     assert(resp);
