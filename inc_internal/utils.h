@@ -196,6 +196,8 @@ uint64_t next_backoff(int *count, int max, uint64_t base);
 
 const char *get_utc_time();
 
+// a request whose answer is given to `cb` as JSON. NULL if the client is closed: no request is started, and `cb` is
+// not called.
 tlsuv_http_req_t* ziti_json_request(
     tlsuv_http_t *clt, const char *method, const char *path,
     void (*cb)(tlsuv_http_resp_t *resp, const char *err, json_object *content, void *ctx),
@@ -204,7 +206,7 @@ tlsuv_http_req_t* ziti_json_request(
 // ziti_json_request for a POST of a model object: `obj`, which `meta` describes, is the JSON body of the request, and
 // the request has the Content-Type for it. The body belongs to the request. As with ziti_json_request, the request is
 // started on the next turn of the loop, and the caller can add headers to the request that is returned.
-// NULL if `obj` cannot be written as JSON: no request is started, and `cb` is not called.
+// NULL if `obj` cannot be written as JSON, or if the client is closed: no request is started, and `cb` is not called.
 tlsuv_http_req_t* ziti_json_post(
     tlsuv_http_t *clt, const char *path, const void *obj, const type_meta *meta,
     void (*cb)(tlsuv_http_resp_t *resp, const char *err, json_object *content, void *ctx),

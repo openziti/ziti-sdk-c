@@ -861,6 +861,11 @@ tlsuv_http_req_t* ziti_json_request(
     jctx->ctx = ctx;
 
     tlsuv_http_req_t *req = tlsuv_http_req(clt, method, path, json_req_cb, jctx);
+    // a closed client starts no request: the callback is never called
+    if (req == NULL) {
+        free(jctx);
+        return NULL;
+    }
     tlsuv_http_req_header(req, HTTP_ACCEPT, APPLICATION_JSON);
     return req;
 }
@@ -883,6 +888,10 @@ tlsuv_http_req_t* ziti_json_post(
     }
 
     tlsuv_http_req_t *req = ziti_json_request(clt, "POST", path, cb, ctx);
+    if (req == NULL) {
+        free(body);
+        return NULL;
+    }
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
     tlsuv_http_req_data(req, body, len, free_json_body);
     return req;

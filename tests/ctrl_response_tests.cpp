@@ -289,3 +289,89 @@ TEST_CASE("session request carries a long service id intact", "[controller]") {
     CHECK(json_object_get_string(json_object_object_get(json.get(), "serviceId")) == service_id);
     CHECK(json_object_get_string(json_object_object_get(json.get(), "type")) == std::string("Dial"));
 }
+
+// Closing the controller fails its requests while it closes, and a callback may start another one then: the client
+// that is closing takes no more requests, so that one fails at once, with the error of the requests that the close
+// cancels, and is not counted as active.
+namespace {
+    struct follow_up {
+        ziti_controller *ctrl;
+        int calls = 0;
+        int err = ZITI_OK;
+    };
+
+    template<typename T>
+    void count_follow_up(T *, const ziti_error *err, void *ctx) {
+        auto f = static_cast<follow_up *>(ctx);
+        f->calls++;
+        f->err = err ? err->err : ZITI_OK;
+    }
+
+    struct first_request {
+        result res;
+        follow_up next;
+        void (*start_next)(follow_up *);
+    };
+}
+
+static void start_after_cancel(ziti_identity_data *data, const ziti_error *err, void *ctx) {
+    auto f = static_cast<first_request *>(ctx);
+    f->res.called = true;
+    f->res.err = err ? err->err : ZITI_OK;
+    free_ziti_identity_data_ptr(data);
+    f->start_next(&f->next);
+}
+
+TEST_CASE("controller-request-started-while-the-client-closes-fails-at-once", "[controller]") {
+    FakeHttpServer server([](const std::string &, const std::string &) { return not_found(); });
+    ctrl_under_test c(server.url());
+    REQUIRE(ziti_ctrl_set_token(&c.ctrl, "a-token") == ZITI_OK);
+
+    first_request first{.next = {.ctrl = &c.ctrl}};
+    first.start_next = [](follow_up *f) {
+        ziti_ctrl_current_api_session(f->ctrl, count_follow_up<ziti_api_session>, f);
+    };
+    ziti_ctrl_current_identity(&c.ctrl, start_after_cancel, &first);
+    ziti_ctrl_close(&c.ctrl);
+
+    CHECK(first.res.called);
+    CHECK(first.res.err == ZITI_DISABLED);
+    CHECK(first.next.calls == 1);
+    CHECK(first.next.err == ZITI_DISABLED);
+    CHECK(c.ctrl.active_reqs == 0);
+}
+
+TEST_CASE("controller-request-with-a-body-started-while-the-client-closes-fails-at-once", "[controller]") {
+    FakeHttpServer server([](const std::string &, const std::string &) { return not_found(); });
+    ctrl_under_test c(server.url());
+    REQUIRE(ziti_ctrl_set_token(&c.ctrl, "a-token") == ZITI_OK);
+
+    first_request first{.next = {.ctrl = &c.ctrl}};
+    first.start_next = [](follow_up *f) {
+        // the caller keeps its body: the request has a copy of it
+        char body[] = R"({"id":"a-posture-check"})";
+        ziti_pr_post(f->ctrl, body, strlen(body), count_follow_up<ziti_pr_response>, f);
+    };
+    ziti_ctrl_current_identity(&c.ctrl, start_after_cancel, &first);
+    ziti_ctrl_close(&c.ctrl);
+
+    CHECK(first.res.called);
+    CHECK(first.next.calls == 1);
+    CHECK(first.next.err == ZITI_DISABLED);
+    CHECK(c.ctrl.active_reqs == 0);
+}
+
+// after ziti_ctrl_close the controller has no client at all: a request fails the same way, it does not crash
+TEST_CASE("controller-request-after-the-controller-is-closed-fails-at-once", "[controller]") {
+    FakeHttpServer server([](const std::string &, const std::string &) { return not_found(); });
+    ctrl_under_test c(server.url());
+    REQUIRE(ziti_ctrl_set_token(&c.ctrl, "a-token") == ZITI_OK);
+    ziti_ctrl_close(&c.ctrl);
+
+    follow_up f{.ctrl = &c.ctrl};
+    ziti_ctrl_current_api_session(&c.ctrl, count_follow_up<ziti_api_session>, &f);
+
+    CHECK(f.calls == 1);
+    CHECK(f.err == ZITI_DISABLED);
+    CHECK(c.ctrl.active_reqs == 0);
+}

@@ -402,6 +402,12 @@ static int legacy_auth_totp(ziti_auth_method_t *self, const char *code, auth_mfa
 
     legacy_present_identity(auth, false);
     tlsuv_http_req_t *req = ziti_json_request(&auth->http, "POST", "/authenticate/mfa", legacy_totp_cb, auth);
+    if (req == NULL) {
+        AUTH_LOG(ERROR, "cannot submit MFA code: the client is closed");
+        free(code_json);
+        auth->mfa_cb = NULL;
+        return ZITI_DISABLED;
+    }
     tlsuv_http_req_header(req, HTTP_ZT_SESSION, auth->session ? auth->session->token : NULL);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
     tlsuv_http_req_data(req, code_json, body_len, free_body_cb);
@@ -602,6 +608,11 @@ static bool legacy_request_cert(struct legacy_auth_s *auth) {
     legacy_present_identity(auth, false);
     tlsuv_http_req_t *req = ziti_json_request(&auth->http, "POST", "/current-api-session/certificates",
                                               legacy_cert_cb, auth);
+    if (req == NULL) {
+        AUTH_LOG(DEBUG, "no session certificate request: the client is closed");
+        free(body);
+        return false;
+    }
     tlsuv_http_req_header(req, HTTP_ZT_SESSION, auth->session->token);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
     tlsuv_http_req_data(req, body, body_len, free_body_cb);
@@ -747,6 +758,11 @@ static void legacy_refresh_session(struct legacy_auth_s *auth) {
     auth->refreshing = true;
     legacy_present_identity(auth, false);
     tlsuv_http_req_t *req = ziti_json_request(&auth->http, "GET", "/current-api-session", legacy_session_cb, auth);
+    if (req == NULL) {
+        // as a refresh that the close cancelled
+        auth->refreshing = false;
+        return;
+    }
     tlsuv_http_req_header(req, HTTP_ZT_SESSION, auth->session->token);
 }
 
@@ -795,6 +811,12 @@ void legacy_timer_cb(uv_timer_t *t) {
 
     legacy_present_identity(auth, auth->has_x509);
     tlsuv_http_req_t *req = ziti_json_request(&auth->http, "POST", "/authenticate", legacy_session_cb, auth);
+    if (req == NULL) {
+        // as a login that the close cancelled
+        free(body);
+        auth->refreshing = false;
+        return;
+    }
 
     if (auth->has_x509) {
         tlsuv_http_req_query(req, 1, &(tlsuv_http_pair){"method", "cert"});

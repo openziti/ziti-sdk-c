@@ -349,7 +349,16 @@ static int ext_oidc_client_configure(ext_oidc_client_t *clt, oidc_config_cb cb) 
 
     OIDC_LOG(DEBUG, "configuring provider[%s]", clt->signer_cfg.provider_url);
     tlsuv_http_set_url(&clt->http, clt->signer_cfg.provider_url);
-    ziti_json_request(&clt->http, "GET", OIDC_CONFIG, internal_config_cb, clt);
+    if (ziti_json_request(&clt->http, "GET", OIDC_CONFIG, internal_config_cb, clt) == NULL) {
+        // the client is closed: the configuration fails as one whose request the close cancelled, and the empty
+        // object that marks a request in flight goes, as internal_config_cb drops it
+        OIDC_LOG(ERROR, "OIDC provider configuration failed: %s", uv_strerror(UV_ECANCELED));
+        json_object_put(clt->config);
+        clt->config = NULL;
+        if (clt->token_cb) {
+            clt->token_cb(clt, EXT_OIDC_CONFIG_FAILED, uv_strerror(UV_ECANCELED));
+        }
+    }
     return 0;
 }
 
@@ -521,6 +530,10 @@ static void request_token(auth_req *req, const char *auth_code) {
     OIDC_LOG(DEBUG, "requesting token path[%s]", token_url);
     tlsuv_http_set_url(&clt->http, token_url);
     tlsuv_http_req_t *token_req = ziti_json_request(&clt->http, "POST", NULL, token_cb, req);
+    if (token_req == NULL) {
+        failed_auth_req(req, strerror(ECANCELED));
+        return;
+    }
     tlsuv_http_pair form[] = {
             {"state",         req->state},
             {"code",          auth_code},
@@ -1364,6 +1377,10 @@ static void ext_refresh_time_cb(uv_timer_t *t) {
 
     tlsuv_http_set_url(&clt->http, token_url);
     tlsuv_http_req_t *req = ziti_json_request(&clt->http, "POST", NULL, refresh_cb, clt);
+    if (req == NULL) {
+        OIDC_LOG(DEBUG, "OIDC token refresh was canceled: the client is closed");
+        return;
+    }
     const char *refresher = json_object_get_string(tok);
     tlsuv_http_req_form(req, 3, (tlsuv_http_pair[]) {
         {"client_id",     clt->signer_cfg.client_id},
