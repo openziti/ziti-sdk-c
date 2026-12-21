@@ -16,8 +16,9 @@
 
 #pragma once
 
-// A loopback HTTP endpoint that plays the controller for the auth methods: the login and the session refresh of a
-// legacy controller, and the request a method makes for a session cert. It records every request (body and headers,
+// A loopback HTTP endpoint that plays the controller for the auth methods: the OIDC login (discovery, authorize, login,
+// code, token), the login and the session refresh of a legacy controller, and the request a method makes for a session
+// cert. It records every request (body and headers,
 // per path) and can script replies. Plain HTTP, one thread per connection.
 //
 // Include it before any SDK header: ziti/model_support.h defines a function-like macro map(t), which breaks libc++'s
@@ -67,6 +68,19 @@ constexpr const char *SESSION_CERTS_PATH = "/edge/client/v1/current-api-session/
 // the routes of a legacy controller: the login, and the session that a refresh asks for
 constexpr const char *LEGACY_AUTH_PATH = "/edge/client/v1/authenticate";
 constexpr const char *LEGACY_SESSION_PATH = "/edge/client/v1/current-api-session";
+// the routes of the OIDC login: discovery (any path that ends with DISCOVERY_SUFFIX), authorize, the login of either
+// leg, the redirect with the code, and the token
+constexpr const char *AUTHORIZE_PATH = "/authorize";
+constexpr const char *LOGIN_JWT_PATH = "/oidc/login/ext-jwt";
+constexpr const char *LOGIN_CERT_PATH = "/oidc/login/cert";
+constexpr const char *CODE_PATH = "/oidc/redirect";
+constexpr const char *TOKEN_PATH = "/token";
+constexpr const char *DISCOVERY_SUFFIX = ".well-known/openid-configuration";
+
+// the access and the refresh token the token route hands out, and an ext-JWT a test can log in with:
+// payload {"iss":"test","exp":4000000000}; the signature is never verified
+constexpr const char *FAKE_JWT =
+    "eyJhbGciOiJub25lIn0.eyJpc3MiOiJ0ZXN0IiwiZXhwIjo0MDAwMDAwMDAwfQ.sig";
 
 // the value of the header `name` in a request's headers (the names compare without regard to case), or ""
 inline std::string fakeEdgeHeaderValue(const std::string &headers, const std::string &name) {
@@ -141,6 +155,23 @@ public:
 
     std::string url(const char *path) const {
         return "http://127.0.0.1:" + std::to_string(port) + path;
+    }
+
+    // added as "session_cert" to every default token response
+    void setSessionCert(const std::string &pem) {
+        std::lock_guard<std::mutex> lock(mu_);
+        session_cert_ = pem;
+    }
+
+    // each scripted reply answers exactly one login (either leg) or one token request, then the default resumes
+    void scriptLogin(const std::string &statusLine, const std::string &body = "") {
+        std::lock_guard<std::mutex> lock(mu_);
+        login_script_.push_back({statusLine, body});
+    }
+
+    void scriptToken(const std::string &statusLine, const std::string &body = "") {
+        std::lock_guard<std::mutex> lock(mu_);
+        token_script_.push_back({statusLine, body});
     }
 
     // answer a request for a session cert (POST SESSION_CERTS_PATH) with a cert issued for the CSR in its body, valid
@@ -311,6 +342,24 @@ private:
         return response("201 Created", json, out);
     }
 
+    // the default token response: FAKE_JWT as the access and the refresh token, with the session cert if one is set
+    std::string tokenBody() {
+        std::string cert;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            cert = session_cert_;
+        }
+        json_object *o = json_object_new_object();
+        json_object_object_add(o, "access_token", json_object_new_string(FAKE_JWT));
+        json_object_object_add(o, "refresh_token", json_object_new_string(FAKE_JWT));
+        if (!cert.empty()) {
+            json_object_object_add(o, "session_cert", json_object_new_string(cert.c_str()));
+        }
+        std::string out = json_object_to_json_string(o);
+        json_object_put(o);
+        return out;
+    }
+
     // session N of the legacy controller, which expires an hour from now
     static std::string sessionJson(int n, const std::string &auth_queries = "[]") {
         time_t now = time(nullptr);
@@ -325,6 +374,28 @@ private:
         const Headers json{{"Content-Type", "application/json"}};
         Scripted s;
 
+        if (path.find(DISCOVERY_SUFFIX) != std::string::npos) {
+            json_object *o = json_object_new_object();
+            json_object_object_add(o, "authorization_endpoint", json_object_new_string(url(AUTHORIZE_PATH).c_str()));
+            json_object_object_add(o, "token_endpoint", json_object_new_string(url(TOKEN_PATH).c_str()));
+            std::string out = json_object_to_json_string(o);
+            json_object_put(o);
+            return response("200 OK", json, out);
+        }
+        if (path == AUTHORIZE_PATH) {
+            return response("302 Found", {{"Location", url(LOGIN_JWT_PATH) + "?authRequestID=test-req-1&x=1"}});
+        }
+        if (path == LOGIN_JWT_PATH || path == LOGIN_CERT_PATH) {
+            if (pop(login_script_, s)) return response(s.statusLine, json, s.body);
+            return response("302 Found", {{"Location", url(CODE_PATH) + "?state=test-state"}});
+        }
+        if (path == CODE_PATH) {
+            return response("302 Found", {{"Location", url("/auth/callback") + "?code=test-code&state=test-state"}});
+        }
+        if (path == TOKEN_PATH) {
+            if (pop(token_script_, s)) return response(s.statusLine, json, s.body);
+            return response("200 OK", json, tokenBody());
+        }
         if (path == LEGACY_AUTH_PATH || path == LEGACY_SESSION_PATH) {
             if (path == LEGACY_SESSION_PATH && pop(session_script_, s)) return response(s.statusLine, json, s.body);
             int n = 0;
@@ -369,6 +440,9 @@ private:
     long http_issue_seconds_ = 0;
     std::deque<Scripted> cert_script_;
     std::deque<Scripted> session_script_;
+    std::string session_cert_; // the session_cert of the default token response, none if empty
+    std::deque<Scripted> login_script_;
+    std::deque<Scripted> token_script_;
     int legacy_sessions_ = 0;
     std::map<std::string, std::vector<std::string>> bodies_;
     std::map<std::string, std::vector<std::string>> heads_; // the request headers, one block per request
