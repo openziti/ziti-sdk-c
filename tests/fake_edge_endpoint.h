@@ -82,8 +82,9 @@ constexpr const char *DISCOVERY_SUFFIX = ".well-known/openid-configuration";
 constexpr const char *FAKE_JWT =
     "eyJhbGciOiJub25lIn0.eyJpc3MiOiJ0ZXN0IiwiZXhwIjo0MDAwMDAwMDAwfQ.sig";
 
-// the value of the header `name` in a request's headers (the names compare without regard to case), or ""
-inline std::string fakeEdgeHeaderValue(const std::string &headers, const std::string &name) {
+// every value of the header `name` in a request's headers, in order (the names compare without regard to case)
+inline std::vector<std::string> fakeEdgeHeaderValues(const std::string &headers, const std::string &name) {
+    std::vector<std::string> values;
     size_t pos = headers.find("\r\n"); // the request line comes first
     while (pos != std::string::npos) {
         pos += 2;
@@ -94,11 +95,17 @@ inline std::string fakeEdgeHeaderValue(const std::string &headers, const std::st
             std::equal(name.begin(), name.end(), line.begin(),
                        [](char a, char b) { return std::tolower((unsigned char) a) == std::tolower((unsigned char) b); })) {
             size_t value = line.find_first_not_of(" \t", colon + 1);
-            return value == std::string::npos ? "" : line.substr(value);
+            values.push_back(value == std::string::npos ? "" : line.substr(value));
         }
         pos = end;
     }
-    return "";
+    return values;
+}
+
+// the value of the header `name` in a request's headers (the first one, if there are several), or ""
+inline std::string fakeEdgeHeaderValue(const std::string &headers, const std::string &name) {
+    auto values = fakeEdgeHeaderValues(headers, name);
+    return values.empty() ? "" : values.front();
 }
 
 inline std::string fakeEdgeUrlDecode(const std::string &in) {
@@ -273,6 +280,18 @@ public:
     // of a legacy one
     std::vector<std::string> certBodies() const { return bodies(SESSION_CERTS_PATH); }
     std::vector<std::string> certAuth() const { return authorizations(SESSION_CERTS_PATH); }
+
+    // every Authorization header of the requests for a session cert, one list per request, in arrival order: the
+    // bearer token and the ext tokens of a client that has them
+    std::vector<std::vector<std::string>> certAuthHeaders() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::vector<std::vector<std::string>> out;
+        auto it = heads_.find(SESSION_CERTS_PATH);
+        if (it != heads_.end()) {
+            for (const auto &block: it->second) out.push_back(fakeEdgeHeaderValues(block, "Authorization"));
+        }
+        return out;
+    }
     std::vector<std::string> certSessions() const { return requestHeaders(SESSION_CERTS_PATH, "zt-session"); }
 
 private:

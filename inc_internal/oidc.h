@@ -38,6 +38,13 @@ enum oidc_status {
     OIDC_EXT_JWT_NEEDED = 6,
 };
 
+// where the session cert pair that a client holds came from
+enum oidc_pair_src {
+    OIDC_PAIR_NONE = 0, // none is held
+    OIDC_PAIR_LOGIN,    // the controller issued it with the token of a login (or of a refresh that carried a CSR)
+    OIDC_PAIR_HTTP,     // the client asked for it itself, over HTTP, because the token response had none
+};
+
 typedef struct oidc_client_s oidc_client_t;
 typedef void (*oidc_config_cb)(oidc_client_t *, int, const char *);
 // data for OIDC_TOKEN_OK is a `const ziti_credential_t *`, the head of a chain: the access token (ZITI_CRED_TYPE_JWT)
@@ -65,16 +72,20 @@ struct oidc_client_s {
     // also send csr_pem with the next refresh; cleared by the next successful token response
     bool csr_rotate;
 
-    // session certificate. when session_cert_enabled is set every full login submits a CSR for a key the client
-    // generates, the cert that comes back is applied to this client's TLS context (refreshes present it), chained with
-    // the token, and rotated before it expires. new_oidc_auth() sets it (the SDK always asks); a client that is used
-    // directly leaves it off. the client owns the pair it pairs with the cert: it presents it on its own TLS context,
-    // chains it (borrowed) with every token it delivers, and frees it by the lifetime rule: only after a callback that
-    // replaces it, or reports a failure, has returned
+    // session certificate. the client wants one when session_cert_enabled is set (new_oidc_auth() sets it: the SDK
+    // always asks) or when it has no identity cert to present. every full login then submits a CSR for a key the
+    // client generates; if the token response has no cert (a controller that ignores the CSR) the client asks for one
+    // itself over HTTP, and the token waits for the answer. the cert is applied to this client's TLS context (refreshes
+    // present it), chained with the token, and renewed before it expires. the client owns the pair it pairs with the
+    // cert: it presents it on its own TLS context, chains it (borrowed) with every token it delivers, and frees it by
+    // the lifetime rule: only after a callback that replaces it, or reports a failure, has returned
     bool session_cert_enabled;
     tlsuv_private_key_t pending_key; // the key of csr_pem, until the cert issued for it arrives
     zt_x509 session_pair;            // the pair in use: refreshes present it, every delivery chains it
     zt_x509 retired_pair;            // a pair that was replaced or abandoned, freed once the next callback has returned
+    enum oidc_pair_src session_pair_src; // where session_pair came from: a LOGIN pair is rotated by a refresh, an HTTP one by a new request
+    tlsuv_http_req_t *cert_req;      // the client's own request for a session cert while it is in flight
+    uint64_t cert_request_timeout;   // ms; 0 means OIDC_CERT_REQUEST_TIMEOUT_MS (tests shorten it)
     int64_t session_cert_rotate_at;  // seconds since the epoch; 0 if there is no cert to rotate
 
     void *config;
