@@ -23,6 +23,11 @@
 #include "issue_cert.h"
 #include <tlsuv/tls_engine.h>
 
+#if _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#endif
+
 extern "C" int parse_enrollment_jwt(
     const char *token, ziti_enrollment_jwt_header *zejh, ziti_enrollment_jwt *zej,
     char **sig, size_t *sig_len);
@@ -321,6 +326,18 @@ static std::string jwtPayload(const std::string &subject) {
     return b64url(R"({"iss":"https://ctrl.example:1280","sub":")" + subject + R"(","em":"ott","jti":"tok-1"})");
 }
 
+// win32crypto verifies ML-DSA only where CNG has it (Windows 11 24H2 / Server 2025 with the November 2025 update)
+static bool cngHasMldsa() {
+#if _WIN32
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (BCryptOpenAlgorithmProvider(&alg, L"ML-DSA", nullptr, 0) < 0) return false;
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return true;
+#else
+    return false;
+#endif
+}
+
 // an ML-DSA key with a self-signed certificate, and an enrollment JWT signed with it as RFC 9964 says:
 // pure ML-DSA (no pre-hash, empty context) over "<header>.<payload>"
 struct MldsaJwt {
@@ -399,10 +416,10 @@ TEST_CASE("enrollment jwt: ML-DSA signature", "[model][crypto]") {
         SKIP("the test's OpenSSL cannot sign with " << alg << ": " << OpenSSL_version(OPENSSL_VERSION));
     }
 
-    // OpenSSL 3.5+ and Windows CNG verify ML-DSA; other backends may not have it, and must refuse it cleanly
+    // OpenSSL 3.5+ and a recent enough Windows CNG verify ML-DSA; other backends may not have it, and must refuse it cleanly
     tls_context *tls = default_tls_context();
     std::string version = tls->version();
-    bool must_verify = version.rfind("OpenSSL", 0) == 0 || version.rfind("win32crypto", 0) == 0;
+    bool must_verify = version.rfind("OpenSSL", 0) == 0 || (version.rfind("win32crypto", 0) == 0 && cngHasMldsa());
     tlsuv_certificate_t cert = nullptr;
     int load_rc = tls->load_cert(&cert, jwt.cert_pem.c_str(), jwt.cert_pem.size());
     if (load_rc != 0 && !must_verify) {
