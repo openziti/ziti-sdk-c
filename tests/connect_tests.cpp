@@ -17,6 +17,7 @@
 #include "catch2_includes.hpp"
 
 // model_support.h #defines `map`: the standard headers go first
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -220,7 +221,8 @@ namespace {
         ziti_connection conn;
 
         // connect_now false: the dial is started and the router has not answered yet, see connected()
-        explicit dial_fixture(bool connect_now = true) {
+        // opts: dial with ziti_dial_with_options() instead of ziti_dial()
+        explicit dial_fixture(bool connect_now = true, const ziti_dial_opts *opts = nullptr) {
             er.name = (char *) "er";
             session.id = (char *) "session";
             model_list_append(&session.edge_routers, &er);
@@ -233,7 +235,11 @@ namespace {
             conn = (ziti_connection) calloc(1, sizeof(*conn));
             conn->ziti_ctx = &ztx;
             ziti_conn_set_data(conn, &app);
-            REQUIRE(ziti_dial(conn, "svc", on_conn, on_data) == ZITI_OK);
+            if (opts) {
+                REQUIRE(ziti_dial_with_options(conn, "svc", opts, on_conn, on_data) == ZITI_OK);
+            } else {
+                REQUIRE(ziti_dial(conn, "svc", on_conn, on_data) == ZITI_OK);
+            }
             REQUIRE(conn->state == Connecting);
             conn->rt_conn_id = 7;
             install(e2ee, conn);
@@ -427,6 +433,69 @@ TEST_CASE("a write gets a ciphertext buffer that fits tls record framing", "[e2e
     }
 
     f.dispose(conn);
+}
+
+TEST_CASE("underlay addr headers are added only when set", "[connect][underlay]") {
+    hdr_t hdrs[4] = {};
+
+    int n = add_underlay_addr_headers(hdrs, 1, InitiatorLocalAddressHeader, "10.0.0.5:80",
+                                      InitiatorRemoteAddressHeader, "192.168.1.10:51234");
+    REQUIRE(n == 3);
+    CHECK(hdrs[1].header_id == InitiatorLocalAddressHeader);
+    CHECK(hdrs[1].length == 11);
+    CHECK(std::string((const char *) hdrs[1].value, hdrs[1].length) == "10.0.0.5:80");
+    CHECK(hdrs[2].header_id == InitiatorRemoteAddressHeader);
+    CHECK(hdrs[2].length == 18);
+    CHECK(std::string((const char *) hdrs[2].value, hdrs[2].length) == "192.168.1.10:51234");
+
+    n = add_underlay_addr_headers(hdrs, 1, TerminatorLocalAddressHeader, nullptr,
+                                  TerminatorRemoteAddressHeader, "127.0.0.1:8000");
+    REQUIRE(n == 2);
+    CHECK(hdrs[1].header_id == TerminatorRemoteAddressHeader);
+    CHECK(std::string((const char *) hdrs[1].value, hdrs[1].length) == "127.0.0.1:8000");
+
+    CHECK(add_underlay_addr_headers(hdrs, 1, TerminatorLocalAddressHeader, nullptr,
+                                    TerminatorRemoteAddressHeader, "") == 1);
+}
+
+TEST_CASE("underlay addresses are formatted like Go's net.Addr", "[connect][underlay]") {
+    char buf[UNDERLAY_ADDR_BUF_LEN];
+
+    struct sockaddr_in in4{};
+    REQUIRE(uv_ip4_addr("10.0.0.5", 80, &in4) == 0);
+    CHECK(fmt_underlay_addr((const struct sockaddr *) &in4, buf, sizeof(buf)) == 11);
+    CHECK(std::string(buf) == "10.0.0.5:80");
+
+    struct sockaddr_in6 in6{};
+    REQUIRE(uv_ip6_addr("fd00::1", 53, &in6) == 0);
+    CHECK(fmt_underlay_addr((const struct sockaddr *) &in6, buf, sizeof(buf)) == 12);
+    CHECK(std::string(buf) == "[fd00::1]:53");
+
+    struct sockaddr_storage unspec{};
+    CHECK(fmt_underlay_addr((const struct sockaddr *) &unspec, buf, sizeof(buf)) == 0);
+    CHECK(fmt_underlay_addr(nullptr, buf, sizeof(buf)) == 0);
+}
+
+TEST_CASE("a dial keeps the underlay addresses from its options", "[connect][underlay]") {
+    // the caller's addresses go away right after the dial: the request keeps them, formatted
+    struct sockaddr_in local{}, remote{};
+    REQUIRE(uv_ip4_addr("10.0.0.5", 80, &local) == 0);
+    REQUIRE(uv_ip4_addr("192.168.1.10", 51234, &remote) == 0);
+    ziti_dial_opts opts{};
+    opts.local_addr = (const struct sockaddr *) &local;
+    opts.remote_addr = (const struct sockaddr *) &remote;
+
+    dial_fixture f(false, &opts);
+    memset(&local, 0, sizeof(local));
+    memset(&remote, 0, sizeof(remote));
+
+    // the service, the session and the edge router each take the sequence up again
+    process_connect(f.conn, nullptr);
+    REQUIRE(f.conn->conn_req != nullptr);
+    CHECK(std::string(cstr_str(&f.conn->conn_req->local_addr)) == "10.0.0.5:80");
+    CHECK(std::string(cstr_str(&f.conn->conn_req->remote_addr)) == "192.168.1.10:51234");
+
+    f.connected();
 }
 
 TEST_CASE("a dial sends the posture data once, however often the connect sequence runs", "[connect][posture]") {

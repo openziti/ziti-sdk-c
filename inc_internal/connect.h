@@ -132,7 +132,44 @@ struct ziti_conn {
 
 };
 
+// a pending dial: the options it was started with and the state of its connect attempts
+struct ziti_conn_req {
+    ziti_session_type session_type;
+    ziti_conn_cb cb;
+    cstr service_id;
+
+    // dial options
+    int connect_timeout_seconds;
+    bool stream;
+    cstr app_data;
+    cstr group;
+    cstr identity;
+    cstr local_addr;  // formatted by fmt_underlay_addr(), empty when not set
+    cstr remote_addr;
+
+    int retry_count;
+    struct waiter_s *waiter;
+    bool failed;
+    // the posture data was sent for this attempt: process_connect() runs again for the service, the session and the router
+    bool posture_sent;
+
+    deadline_t deadline;
+};
+
 int conn_bridge_info(ziti_connection conn, char *buf, size_t buflen);
+
+// fits any address fmt_underlay_addr() writes
+#define UNDERLAY_ADDR_BUF_LEN 64
+
+// formats an AF_INET or AF_INET6 address as "ip:port" or "[ip]:port", the form Go's net.Addr uses
+// for the router tunneler's addresses; returns the length, or 0 (and an empty buf) for NULL or any
+// other family
+size_t fmt_underlay_addr(const struct sockaddr *sa, char *buf, size_t buflen);
+
+// appends a header for each of local and remote that is set (non-NULL, non-empty) to hdrs[n..],
+// value without the terminating NUL; returns the new header count
+int add_underlay_addr_headers(hdr_t *hdrs, int n, int local_id, const char *local,
+                              int remote_id, const char *remote);
 
 void process_connect(struct ziti_conn *conn, ziti_session *session);
 

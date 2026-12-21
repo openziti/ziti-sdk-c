@@ -65,27 +65,6 @@ struct local_hash {
 #define HASH_FMT_ARG(lh) (lh).i32[0],(lh).i32[1],(lh).i32[2],(lh).i32[3], \
                          (lh).i32[4],(lh).i32[5],(lh).i32[6],(lh).i32[7]
 
-struct ziti_conn_req {
-    ziti_session_type session_type;
-    ziti_conn_cb cb;
-    cstr service_id;
-
-    // dial options
-    int connect_timeout_seconds;
-    bool stream;
-    cstr app_data;
-    cstr group;
-    cstr identity;
-
-    int retry_count;
-    struct waiter_s *waiter;
-    bool failed;
-    // the posture data was sent for this attempt: process_connect() runs again for the service, the session and the router
-    bool posture_sent;
-
-    deadline_t deadline;
-};
-
 static void flush_connection(ziti_connection conn);
 
 static bool flush_to_service(ziti_connection conn);
@@ -161,6 +140,55 @@ static void clone_ziti_dial_opts(struct ziti_conn_req *req, const ziti_dial_opts
     if (dial_opts->app_data != NULL && dial_opts->app_data_sz > 0) {
         req->app_data = cstr_with_n(dial_opts->app_data, (long)dial_opts->app_data_sz);
     }
+
+    char addr[UNDERLAY_ADDR_BUF_LEN];
+    if (fmt_underlay_addr(dial_opts->local_addr, addr, sizeof(addr)) > 0) {
+        req->local_addr = cstr_from(addr);
+    }
+    if (fmt_underlay_addr(dial_opts->remote_addr, addr, sizeof(addr)) > 0) {
+        req->remote_addr = cstr_from(addr);
+    }
+}
+
+size_t fmt_underlay_addr(const struct sockaddr *sa, char *buf, size_t buflen) {
+    if (buflen == 0) return 0;
+    buf[0] = '\0';
+    if (sa == NULL) return 0;
+
+    char ip[INET6_ADDRSTRLEN];
+    int n;
+    switch (sa->sa_family) {
+        case AF_INET: {
+            const struct sockaddr_in *in4 = (const struct sockaddr_in *) sa;
+            if (uv_ip4_name(in4, ip, sizeof(ip)) != 0) return 0;
+            n = snprintf(buf, buflen, "%s:%u", ip, (unsigned) ntohs(in4->sin_port));
+            break;
+        }
+        case AF_INET6: {
+            const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *) sa;
+            if (uv_ip6_name(in6, ip, sizeof(ip)) != 0) return 0;
+            n = snprintf(buf, buflen, "[%s]:%u", ip, (unsigned) ntohs(in6->sin6_port));
+            break;
+        }
+        default:
+            return 0;
+    }
+    if (n < 0 || (size_t) n >= buflen) {
+        buf[0] = '\0';
+        return 0;
+    }
+    return (size_t) n;
+}
+
+int add_underlay_addr_headers(hdr_t *hdrs, int n, int local_id, const char *local,
+                              int remote_id, const char *remote) {
+    if (local && local[0] != '\0') {
+        hdrs[n++] = (hdr_t){ .header_id = local_id, .length = (uint32_t) strlen(local), .value = (const uint8_t *) local };
+    }
+    if (remote && remote[0] != '\0') {
+        hdrs[n++] = (hdr_t){ .header_id = remote_id, .length = (uint32_t) strlen(remote), .value = (const uint8_t *) remote };
+    }
+    return n;
 }
 
 void ziti_dial_opts_free(ziti_dial_opts *opts) {
@@ -180,6 +208,8 @@ static void free_conn_req(struct ziti_conn_req *r) {
     cstr_drop(&r->service_id);
     cstr_drop(&r->group);
     cstr_drop(&r->identity);
+    cstr_drop(&r->local_addr);
+    cstr_drop(&r->remote_addr);
     free(r);
 }
 
@@ -1367,6 +1397,8 @@ static int ziti_channel_start_connection(struct ziti_conn *conn, ziti_channel_t 
             { .header_id = -1, },
             { .header_id = -1, },
             { .header_id = -1, },
+            { .header_id = -1, },
+            { .header_id = -1, },
     };
     int nheaders = 3;
     if (pk.key_len > 0) {
@@ -1405,6 +1437,10 @@ static int ziti_channel_start_connection(struct ziti_conn *conn, ziti_channel_t 
         nheaders++;
     }
 
+    nheaders = add_underlay_addr_headers(headers, nheaders,
+                                         InitiatorLocalAddressHeader, cstr_str(&req->local_addr),
+                                         InitiatorRemoteAddressHeader, cstr_str(&req->remote_addr));
+
     assert(nheaders < c_arraylen(headers));
     req->waiter = ziti_channel_send_for_reply(ch, content_type, headers, nheaders,
                                               (const uint8_t*)session->token, strlen(session->token),
@@ -1435,6 +1471,10 @@ static void accept_cb(ziti_connection conn, ssize_t i, void *data) {
 }
 
 int ziti_accept(ziti_connection conn, ziti_conn_cb cb, ziti_data_cb data_cb) {
+    return ziti_accept_with_opts(conn, NULL, cb, data_cb);
+}
+
+int ziti_accept_with_opts(ziti_connection conn, const ziti_accept_opts *opts, ziti_conn_cb cb, ziti_data_cb data_cb) {
 
     if (conn->state == Disconnected) {
         return ZITI_CONN_CLOSED;
@@ -1462,7 +1502,7 @@ int ziti_accept(ziti_connection conn, ziti_conn_cb cb, ziti_data_cb data_cb) {
     int32_t clt_conn_id = htole32(conn->rt_conn_id);
     e2ee_pub_t pk = conn->e2ee->pub(conn->e2ee);
 
-    hdr_t headers[4] = {
+    hdr_t headers[6] = {
             {
                     .header_id = ConnIdHeader,
                     .length = sizeof(conn_id),
@@ -1486,6 +1526,15 @@ int ziti_accept(ziti_connection conn, ziti_conn_cb cb, ziti_data_cb data_cb) {
         headers[num_headers].length = pk.key_len;
         num_headers++;
     }
+    char local_addr[UNDERLAY_ADDR_BUF_LEN] = "";
+    char remote_addr[UNDERLAY_ADDR_BUF_LEN] = "";
+    if (opts) {
+        fmt_underlay_addr(opts->local_addr, local_addr, sizeof(local_addr));
+        fmt_underlay_addr(opts->remote_addr, remote_addr, sizeof(remote_addr));
+    }
+    num_headers = add_underlay_addr_headers(headers, num_headers,
+                                            TerminatorLocalAddressHeader, local_addr,
+                                            TerminatorRemoteAddressHeader, remote_addr);
 
     struct ziti_write_req_s *ar = calloc(1, sizeof(*ar));
     ar->conn = conn;
