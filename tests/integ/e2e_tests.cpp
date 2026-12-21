@@ -469,3 +469,105 @@ TEST_CASE_METHOD(E2ETest, "e2ee connection test", "[e2ee]") {
         ZITI_LOG(INFO, "test is done");
     }
 }
+
+// Dials and accepts with underlay addresses, for test_underlay_addrs in test_integ.py: it reads the circuit's events and
+// checks that the router passed these addresses through to the controller. One of each pair is IPv6, for the brackets.
+TEST_CASE_METHOD(E2ETest, "underlay addresses on dial and accept", "[underlay-addrs]") {
+    ensureService(server);
+    REQUIRE(waitForTerminators(test_service(), false));
+
+    struct srv_ctx_s {
+        bool bound{false};
+        int bound_res{ZITI_OK};
+        ziti_connection srv_conn{};
+        int accept_res{ZITI_OK};
+        bool srv_closed{false};
+    } srv_ctx;
+    ziti_connection srv{};
+    REQUIRE_ZITI_OK(ziti_conn_init(server, &srv, &srv_ctx));
+    REQUIRE_ZITI_OK(ziti_listen(
+        srv, test_service(),
+        [](ziti_connection s, int status) {
+            auto s_ctx = static_cast<struct srv_ctx_s *>(ziti_conn_data(s));
+            if (status == ZITI_OK) s_ctx->bound = true;
+            else s_ctx->bound_res = status;
+        },
+        [](ziti_connection s, ziti_connection c, int status, const ziti_client_ctx *) {
+            auto s_ctx = static_cast<struct srv_ctx_s *>(ziti_conn_data(s));
+            if (status != ZITI_OK) return;
+            s_ctx->srv_conn = c;
+            ziti_conn_set_data(c, s_ctx);
+
+            struct sockaddr_in local{};
+            struct sockaddr_in6 remote{};
+            uv_ip4_addr("127.0.0.1", 40001, &local);
+            uv_ip6_addr("::1", 8000, &remote);
+            ziti_accept_opts opts{};
+            opts.local_addr = (const struct sockaddr *) &local;
+            opts.remote_addr = (const struct sockaddr *) &remote;
+            s_ctx->accept_res = ziti_accept_with_opts(
+                c, &opts, [](ziti_connection, int) {},
+                [](ziti_connection c, const uint8_t *data, ssize_t len) {
+                    if (len < 0) {
+                        ziti_close(c, nullptr);
+                        return (ssize_t) 0;
+                    }
+                    ziti_write(c, (uint8_t *) data, len, nullptr, nullptr);  // echo
+                    return len;
+                });
+        }));
+    REQUIRE(run(UNTIL(srv_ctx.bound || srv_ctx.bound_res != ZITI_OK)));
+    INFO("bound result: " << ziti_errorstr(srv_ctx.bound_res));
+    REQUIRE(srv_ctx.bound);
+    REQUIRE(waitForTerminators(test_service(), true));
+
+    struct clt_ctx_s {
+        int connect_res{-1};
+        std::string received;
+        int receive_error{ZITI_OK};
+        bool closed{false};
+    } clt_ctx;
+    struct sockaddr_in local{};
+    struct sockaddr_in6 remote{};
+    REQUIRE(uv_ip4_addr("10.20.30.40", 8080, &local) == 0);
+    REQUIRE(uv_ip6_addr("fd00::5", 51234, &remote) == 0);
+    ziti_dial_opts dial_opts{};
+    dial_opts.local_addr = (const struct sockaddr *) &local;
+    dial_opts.remote_addr = (const struct sockaddr *) &remote;
+
+    ziti_connection clt_conn{};
+    REQUIRE_ZITI_OK(ziti_conn_init(client, &clt_conn, &clt_ctx));
+    REQUIRE_ZITI_OK(ziti_dial_with_options(
+        clt_conn, test_service(), &dial_opts,
+        [](ziti_connection c, int status) {
+            static_cast<struct clt_ctx_s *>(ziti_conn_data(c))->connect_res = status;
+        },
+        [](ziti_connection c, const uint8_t *data, ssize_t len) {
+            auto c_ctx = static_cast<struct clt_ctx_s *>(ziti_conn_data(c));
+            if (len < 0) {
+                c_ctx->receive_error = (int) len;
+                return (ssize_t) 0;
+            }
+            c_ctx->received.append((const char *) data, len);
+            return len;
+        }));
+    REQUIRE(run(UNTIL(clt_ctx.connect_res != -1)));
+    INFO("connect result: " << ziti_errorstr(clt_ctx.connect_res));
+    REQUIRE(clt_ctx.connect_res == ZITI_OK);
+    REQUIRE_ZITI_OK(srv_ctx.accept_res);
+
+    // the circuit carries data both ways, whether or not the router knows the headers
+    const std::string msg = "underlay addresses";
+    REQUIRE_ZITI_OK(ziti_write(clt_conn, (uint8_t *) msg.data(), msg.size(), nullptr, nullptr));
+    REQUIRE(run(UNTIL(clt_ctx.received.size() >= msg.size() || clt_ctx.receive_error != ZITI_OK)));
+    REQUIRE(clt_ctx.received == msg);
+
+    ziti_close(clt_conn, [](ziti_connection c) {
+        static_cast<struct clt_ctx_s *>(ziti_conn_data(c))->closed = true;
+    });
+    ziti_close(srv, [](ziti_connection c) {
+        static_cast<struct srv_ctx_s *>(ziti_conn_data(c))->bound = false;
+    });
+    INFO("clt_closed: " << clt_ctx.closed << " still bound: " << srv_ctx.bound);
+    REQUIRE(run(UNTIL(clt_ctx.closed && !srv_ctx.bound)));
+}
