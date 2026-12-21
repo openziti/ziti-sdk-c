@@ -101,6 +101,35 @@ inline std::string fakeEdgeHeaderValue(const std::string &headers, const std::st
     return "";
 }
 
+inline std::string fakeEdgeUrlDecode(const std::string &in) {
+    std::string out;
+    for (size_t i = 0; i < in.size(); i++) {
+        if (in[i] == '+') {
+            out += ' ';
+        } else if (in[i] == '%' && i + 2 < in.size()) {
+            out += (char) std::stoi(in.substr(i + 1, 2), nullptr, 16);
+            i += 2;
+        } else {
+            out += in[i];
+        }
+    }
+    return out;
+}
+
+// the value of `name` in an application/x-www-form-urlencoded body, or ""
+inline std::string fakeEdgeFormValue(const std::string &form, const std::string &name) {
+    size_t pos = 0;
+    while (pos < form.size()) {
+        size_t end = form.find('&', pos);
+        if (end == std::string::npos) end = form.size();
+        std::string pair = form.substr(pos, end - pos);
+        size_t eq = pair.find('=');
+        if (eq != std::string::npos && pair.substr(0, eq) == name) return fakeEdgeUrlDecode(pair.substr(eq + 1));
+        pos = end + 1;
+    }
+    return "";
+}
+
 inline std::string fakeEdgeIso8601(time_t t) {
     struct tm tm = {};
 #if _WIN32
@@ -161,6 +190,13 @@ public:
     void setSessionCert(const std::string &pem) {
         std::lock_guard<std::mutex> lock(mu_);
         session_cert_ = pem;
+    }
+
+    // answer token requests that are about a CSR (a code exchange after a login that submitted one, or a refresh
+    // that carries one) with a session_cert issued for that CSR, valid for `seconds`. 0 stops it
+    void issueCerts(long seconds) {
+        std::lock_guard<std::mutex> lock(mu_);
+        issue_seconds_ = seconds;
     }
 
     // each scripted reply answers exactly one login (either leg) or one token request, then the default resumes
@@ -342,12 +378,29 @@ private:
         return response("201 Created", json, out);
     }
 
-    // the default token response: FAKE_JWT as the access and the refresh token, with the session cert if one is set
-    std::string tokenBody() {
+    // the CSR a token request is about: a refresh names it, a code exchange is about the CSR of the login
+    std::string csrOf(const std::string &request) {
+        std::string csr = fakeEdgeFormValue(request, "csr_pem");
+        if (csr.empty() && fakeEdgeFormValue(request, "grant_type") == "authorization_code") {
+            std::lock_guard<std::mutex> lock(mu_);
+            csr = login_csr_;
+        }
+        return csr;
+    }
+
+    // the default token response: FAKE_JWT as the access and the refresh token, with the session cert if one is set,
+    // else one issued for the CSR of the request if issueCerts() says so
+    std::string tokenBody(const std::string &request) {
         std::string cert;
+        long valid = 0;
         {
             std::lock_guard<std::mutex> lock(mu_);
             cert = session_cert_;
+            valid = issue_seconds_;
+        }
+        std::string csr = csrOf(request);
+        if (cert.empty() && valid > 0 && !csr.empty()) {
+            cert = issueCertForCsr(csr, valid);
         }
         json_object *o = json_object_new_object();
         json_object_object_add(o, "access_token", json_object_new_string(FAKE_JWT));
@@ -386,6 +439,13 @@ private:
             return response("302 Found", {{"Location", url(LOGIN_JWT_PATH) + "?authRequestID=test-req-1&x=1"}});
         }
         if (path == LOGIN_JWT_PATH || path == LOGIN_CERT_PATH) {
+            json_object *b = json_tokener_parse(body.c_str());
+            json_object *csr = b ? json_object_object_get(b, "csrPem") : nullptr;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                login_csr_ = csr ? json_object_get_string(csr) : "";
+            }
+            json_object_put(b);
             if (pop(login_script_, s)) return response(s.statusLine, json, s.body);
             return response("302 Found", {{"Location", url(CODE_PATH) + "?state=test-state"}});
         }
@@ -394,7 +454,7 @@ private:
         }
         if (path == TOKEN_PATH) {
             if (pop(token_script_, s)) return response(s.statusLine, json, s.body);
-            return response("200 OK", json, tokenBody());
+            return response("200 OK", json, tokenBody(body));
         }
         if (path == LEGACY_AUTH_PATH || path == LEGACY_SESSION_PATH) {
             if (path == LEGACY_SESSION_PATH && pop(session_script_, s)) return response(s.statusLine, json, s.body);
@@ -443,6 +503,8 @@ private:
     std::string session_cert_; // the session_cert of the default token response, none if empty
     std::deque<Scripted> login_script_;
     std::deque<Scripted> token_script_;
+    long issue_seconds_ = 0;
+    std::string login_csr_; // the CSR of the last login
     int legacy_sessions_ = 0;
     std::map<std::string, std::vector<std::string>> bodies_;
     std::map<std::string, std::vector<std::string>> heads_; // the request headers, one block per request

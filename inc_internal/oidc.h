@@ -40,9 +40,12 @@ enum oidc_status {
 
 typedef struct oidc_client_s oidc_client_t;
 typedef void (*oidc_config_cb)(oidc_client_t *, int, const char *);
-// data for OIDC_TOKEN_OK is a `const ziti_credential_t *`, the head of a chain: the access token (ZITI_CRED_TYPE_JWT),
-// which zt_credentials_token() reads. the chain is the client's for the duration of the call: copy what you keep.
-// data for OIDC_TOKEN_FAILED is the reason string, or NULL.
+// data for OIDC_TOKEN_OK is a `const ziti_credential_t *`, the head of a chain: the access token (ZITI_CRED_TYPE_JWT)
+// and, linked through `next`, the cert to present (ZITI_CRED_TYPE_X509, key and cert): the session pair the client
+// holds, else the identity cert it was lent. the chain is borrowed for the duration of the call, and so are the key and the
+// cert: they belong to the client (or to whoever lent the identity cert), which frees a session pair only after the
+// callback that replaces it, or the one that reports a failure, has returned. data for OIDC_TOKEN_FAILED is the
+// reason string, or NULL.
 typedef void (*oidc_token_cb)(oidc_client_t *, enum oidc_status, const void *data);
 typedef void (*oidc_close_cb)(oidc_client_t *);
 
@@ -61,6 +64,18 @@ struct oidc_client_s {
     char *csr_pem;
     // also send csr_pem with the next refresh; cleared by the next successful token response
     bool csr_rotate;
+
+    // session certificate. when session_cert_enabled is set every full login submits a CSR for a key the client
+    // generates, the cert that comes back is applied to this client's TLS context (refreshes present it), chained with
+    // the token, and rotated before it expires. new_oidc_auth() sets it (the SDK always asks); a client that is used
+    // directly leaves it off. the client owns the pair it pairs with the cert: it presents it on its own TLS context,
+    // chains it (borrowed) with every token it delivers, and frees it by the lifetime rule: only after a callback that
+    // replaces it, or reports a failure, has returned
+    bool session_cert_enabled;
+    tlsuv_private_key_t pending_key; // the key of csr_pem, until the cert issued for it arrives
+    zt_x509 session_pair;            // the pair in use: refreshes present it, every delivery chains it
+    zt_x509 retired_pair;            // a pair that was replaced or abandoned, freed once the next callback has returned
+    int64_t session_cert_rotate_at;  // seconds since the epoch; 0 if there is no cert to rotate
 
     void *config;
     zt_jwt current;

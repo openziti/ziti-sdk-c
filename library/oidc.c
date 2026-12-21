@@ -29,6 +29,7 @@
 #include "credentials.h"
 #include "internal_model.h"
 #include "oidc.h"
+#include "session_cert_req.h"
 #include "utils.h"
 #include "zt_internal.h"
 #include "ziti/errors.h"
@@ -82,6 +83,11 @@ static void oidc_client_set_tokens(oidc_client_t *clt, json_object *tok_json);
 static void failed_auth_req(struct auth_req *req, tlsuv_http_resp_t *resp, json_object *body, const char *error);
 
 static void refresh_time_cb(uv_timer_t *t);
+
+static void oidc_use_login_cert(oidc_client_t *clt);
+static int oidc_prepare_csr(oidc_client_t *clt, bool rotate);
+static void oidc_retire_pair(oidc_client_t *clt);
+static void oidc_report_failed(oidc_client_t *clt, const void *reason);
 
 static uint64_t oidc_refresh_delay(oidc_client_t *clt);
 
@@ -595,7 +601,7 @@ static void failed_auth_req(auth_req *req, tlsuv_http_resp_t *resp, json_object 
 
     if (clt->token_cb) {
         OIDC_LOG(WARN, "OIDC authorization failed: %s", error);
-        clt->token_cb(clt, OIDC_TOKEN_FAILED, error);
+        oidc_report_failed(clt, error);
     }
 }
 
@@ -831,6 +837,17 @@ int oidc_client_start(oidc_client_t *clt, oidc_token_cb cb) {
     auth_req *req = new_auth_req(clt);
     clt->request = req;
 
+    // a login presents the identity cert, or none, whatever the last refresh presented. set before the URL: setting
+    // the URL makes the client rebuild its TLS engine for the next connection, and the engine is what captures the
+    // cert. the session pair we presented is abandoned: it waits in retired_pair, because the receiver of the last
+    // callback may still present it until the callback of this login has returned
+    oidc_use_login_cert(clt);
+    oidc_retire_pair(clt);
+    clt->session_cert_rotate_at = 0;
+    if (clt->session_cert_enabled && oidc_prepare_csr(clt, false) != 0) {
+        OIDC_LOG(WARN, "logging in without a session certificate");
+    }
+
     int rc = tlsuv_http_set_url(&clt->http, auth_url);
     if (rc == 0) {
         tlsuv_http_req_t *http_req = ziti_json_request(&clt->http, "POST", NULL, auth_cb, req);
@@ -1015,6 +1032,18 @@ int oidc_client_close(oidc_client_t *clt, oidc_close_cb cb) {
     failover_forget(clt);
     cstr_drop(&clt->failover_url);
     FREE(clt->csr_pem);
+    if (clt->pending_key) {
+        clt->pending_key->free(clt->pending_key);
+        clt->pending_key = NULL;
+    }
+    // the pairs go with the client, which owns them: its TLS context only borrows the one it presents, so it lets go
+    // of it before the pair is freed. whoever got the pairs in a callback has reset its contexts before closing us.
+    // nothing of the identity cert is read: it was lent for the logins, and the lender may have let it go already
+    if (clt->tls && (clt->session_pair.cert != NULL || clt->retired_pair.cert != NULL)) {
+        clt->tls->set_own_cert(clt->tls, NULL, NULL);
+    }
+    zt_x509_drop(&clt->session_pair);
+    zt_x509_drop(&clt->retired_pair);
     model_map_clear(&clt->ext_tokens, (_free_f)zt_jwt_free);
     zt_jwt_drop(&clt->current);
     zt_jwt_drop(&clt->refresh_token);
@@ -1033,6 +1062,132 @@ int oidc_client_set_csr(oidc_client_t *clt, const char *csr_pem, bool rotate) {
     return 0;
 }
 
+// the login legs, and a refresh while no session cert is active, present the identity cert (a cert login
+// authenticates with it), or no cert
+static void oidc_use_login_cert(oidc_client_t *clt) {
+    if (clt->x509 && clt->x509->cert != NULL) {
+        clt->tls->set_own_cert(clt->tls, clt->x509->key, clt->x509->cert);
+    } else {
+        clt->tls->set_own_cert(clt->tls, NULL, NULL);
+    }
+}
+
+// the cert this client presents outside of a login: the session pair it holds, else the identity cert
+static void oidc_use_current_cert(oidc_client_t *clt) {
+    if (clt->session_pair.cert != NULL) {
+        clt->tls->set_own_cert(clt->tls, clt->session_pair.key, clt->session_pair.cert);
+    } else {
+        oidc_use_login_cert(clt);
+    }
+}
+
+// the pair in use is replaced or abandoned. the receiver of an earlier callback may still present it, so it is not
+// freed here: it waits in retired_pair until the next callback has returned (or until the client is closed). at most
+// one pair waits: a pair is only held after a delivery, and a delivery frees what waited
+static void oidc_retire_pair(oidc_client_t *clt) {
+    if (clt->session_pair.cert == NULL && clt->session_pair.key == NULL) {
+        return;
+    }
+    zt_x509_drop(&clt->retired_pair);
+    clt->retired_pair = clt->session_pair;
+    memset(&clt->session_pair, 0, sizeof(clt->session_pair));
+}
+
+// reports a failed login or refresh. the receiver resets its contexts to the identity cert in this callback, so what
+// the client had retired is presented by nobody once it has returned
+static void oidc_report_failed(oidc_client_t *clt, const void *reason) {
+    clt->token_cb(clt, OIDC_TOKEN_FAILED, reason);
+    zt_x509_drop(&clt->retired_pair);
+}
+
+// the CSR that the next login (or, with rotate, the next refresh) submits. the key is generated here and kept until
+// the cert issued for it arrives; a key and CSR that are still waiting are reused
+static int oidc_prepare_csr(oidc_client_t *clt, bool rotate) {
+    if (clt->close_cb != NULL) {
+        // the close freed the key and the CSR, and a closed client starts no request that would carry a new pair:
+        // nothing would ever free it
+        return -1;
+    }
+
+    if (clt->pending_key == NULL) {
+        oidc_client_set_csr(clt, NULL, false); // a CSR is only good for the key it was made for
+    }
+
+    if (clt->csr_pem != NULL) {
+        clt->csr_rotate = rotate;
+        return 0;
+    }
+
+    uv_timeval64_t now;
+    uv_gettimeofday(&now);
+    char common_name[65]; // X509.CN has a limit of 64 chars
+    snprintf(common_name, sizeof(common_name), "ziti-sdk-%" PRId64, (int64_t) now.tv_sec);
+
+    OIDC_LOG(DEBUG, "creating session CSR with CN=%s", common_name);
+    char *csr = NULL;
+    if (zt_session_cert_csr(clt->tls, &clt->pending_key, common_name, &csr) != 0) {
+        OIDC_LOG(ERROR, "failed to generate the key or the CSR for the session certificate");
+        return -1;
+    }
+    oidc_client_set_csr(clt, csr, rotate);
+    free(csr);
+    return 0;
+}
+
+// a refresh that starts when the session cert is due carries a CSR for a new key
+static void oidc_prepare_rotation(oidc_client_t *clt) {
+    if (!clt->session_cert_enabled || clt->session_pair.cert == NULL || clt->session_cert_rotate_at == 0) {
+        return;
+    }
+    uv_timeval64_t now;
+    uv_gettimeofday(&now);
+    if (now.tv_sec < clt->session_cert_rotate_at) {
+        return;
+    }
+    OIDC_LOG(DEBUG, "rotating the session certificate");
+    if (oidc_prepare_csr(clt, true) != 0) {
+        OIDC_LOG(WARN, "cannot build a CSR, the session certificate is not rotated");
+    }
+}
+
+// the controller issued a session cert for the CSR we submitted: pair it with the key it was generated for and
+// present the pair on this client's TLS context, which is what the next refresh uses. the pair is the client's from
+// here on; the one it replaces waits in retired_pair until the callback that delivers this one has returned
+static bool oidc_pair_session_cert(oidc_client_t *clt, const char *pem) {
+    if (clt->pending_key == NULL) {
+        OIDC_LOG(WARN, "the controller returned a session certificate, but no CSR was submitted: ignoring it");
+        return false;
+    }
+
+    tlsuv_certificate_t cert = NULL;
+    if (clt->tls->load_cert(&cert, pem, strlen(pem)) != 0) {
+        OIDC_LOG(ERROR, "failed to parse the session_cert returned by the controller");
+        return false;
+    }
+
+    if (clt->tls->set_own_cert(clt->tls, clt->pending_key, cert) != 0) {
+        OIDC_LOG(ERROR, "the session_cert returned by the controller does not match the key of the CSR");
+        cert->free(cert);
+        oidc_use_current_cert(clt); // the failed attempt may have left the context without a cert
+        return false;
+    }
+
+    // for the expiration only: a borrowed credential owns nothing
+    ziti_credential_t view;
+    zt_credential_from_x509(clt->pending_key, cert, &view);
+
+    oidc_retire_pair(clt);
+    clt->session_pair = (zt_x509){.key = clt->pending_key, .cert = cert};
+    clt->pending_key = NULL;
+    FREE(clt->csr_pem); // a CSR is only good for its key
+    clt->csr_rotate = false;
+    clt->session_cert_rotate_at = zt_session_cert_due_at(view.expiration);
+    if (clt->session_cert_rotate_at == 0) {
+        OIDC_LOG(WARN, "cannot tell when the session certificate expires: it will not be rotated");
+    }
+    return true;
+}
+
 static void oidc_client_set_tokens(oidc_client_t *clt, json_object *tok_json) {
     if (clt->close_cb) {
         OIDC_LOG(WARN, "already closed");
@@ -1041,14 +1196,14 @@ static void oidc_client_set_tokens(oidc_client_t *clt, json_object *tok_json) {
     struct json_object *jt = json_object_object_get(tok_json, INTERNAL_TOKEN_TYPE);
     if (!jt) {
         OIDC_LOG(ERROR, INTERNAL_TOKEN_TYPE " was not provided by Ziti Controller");
-        clt->token_cb(clt, OIDC_TOKEN_FAILED, NULL);
+        oidc_report_failed(clt, NULL);
         return;
     }
 
     const char *token_str = json_object_get_string(jt);
     if (zt_jwt_parse(token_str, &clt->current)) {
         OIDC_LOG(ERROR, "failed to parse " INTERNAL_TOKEN_TYPE " as JWT");
-        clt->token_cb(clt, OIDC_TOKEN_FAILED, NULL);
+        oidc_report_failed(clt, NULL);
         return;
     }
     uv_timeval64_t now;
@@ -1059,15 +1214,46 @@ static void oidc_client_set_tokens(oidc_client_t *clt, json_object *tok_json) {
     reset_auth_retry(clt);
     clt->server_error_answers = 0;
 
-    // the token goes out as a chain of credentials, borrowed by the callback
+    const bool rotation_asked = clt->csr_rotate;
+    bool paired = false;
+    json_object *session_cert_json = json_object_object_get(tok_json, "session_cert");
+    const char *session_cert_pem = session_cert_json ? json_object_get_string(session_cert_json) : NULL;
+    if (session_cert_pem != NULL && session_cert_pem[0] != '\0') {
+        paired = oidc_pair_session_cert(clt, session_cert_pem);
+    }
+
+    // everything this response authenticated us with goes out in one chain of credentials: the token and the cert to
+    // present with it, the session pair the token is bound to or else the identity cert. delivered together, so the
+    // receiver has the cert before it puts the token to use. all of it is borrowed for the duration of the call: the
+    // token credential shares the client's token, the cert credential the key and cert of the pair (the client's) or of
+    // the identity (the lender's), and none of it is dropped
     ziti_credential_t token_cred;
     memset(&token_cred, 0, sizeof(token_cred));
     token_cred.type = ZITI_CRED_TYPE_JWT;
     token_cred.expiration = clt->current.expiration;
     token_cred.jwt = clt->current; // shallow copy, never dropped: the client keeps owning the token
+
+    ziti_credential_t cert_cred;
+    if (clt->session_pair.cert != NULL) {
+        zt_credential_from_x509(clt->session_pair.key, clt->session_pair.cert, &cert_cred);
+        token_cred.next = &cert_cred;
+    } else if (clt->x509 && clt->x509->key != NULL && clt->x509->cert != NULL) {
+        zt_credential_from_x509(clt->x509->key, clt->x509->cert, &cert_cred);
+        token_cred.next = &cert_cred;
+    }
+
     if (clt->token_cb) {
         clt->token_cb(clt, OIDC_TOKEN_OK, &token_cred);
     }
+    // the receiver presents what this callback carried now: a pair this one replaced is presented by nobody
+    zt_x509_drop(&clt->retired_pair);
+
+    if (!paired && rotation_asked) {
+        // the controller ignored the CSR (a session that is not cert-bound): the cert in use stays, and is not rotated
+        OIDC_LOG(WARN, "the controller issued no session certificate for the rotation");
+        clt->session_cert_rotate_at = 0;
+    }
+    clt->csr_rotate = false; // a successful token response settles a pending rotation
 
     json_object *refresh_tok = json_object_object_get(tok_json, "refresh_token");
     if (zt_jwt_parse(json_object_get_string(refresh_tok), &clt->refresh_token)) {
@@ -1078,6 +1264,12 @@ static void oidc_client_set_tokens(oidc_client_t *clt, json_object *tok_json) {
     }
 
     uint64_t delay = oidc_refresh_delay(clt);
+    if (clt->session_cert_rotate_at != 0) {
+        // the refresh that rotates the session cert is the token refresh: wake up for whichever comes first
+        int64_t until = clt->session_cert_rotate_at - now.tv_sec;
+        uint64_t until_ms = until > 0 ? (uint64_t) until * 1000 : 0;
+        if (until_ms < delay) delay = until_ms;
+    }
     assert(clt->timer && !uv_is_closing((uv_handle_t*)clt->timer));
     OIDC_LOG(DEBUG, "scheduling token refresh in %" PRIu64 ".%03" PRIu64 " s", delay/1000, delay%1000);
     uv_timer_start(clt->timer, refresh_time_cb, delay, 0);
@@ -1172,9 +1364,16 @@ static void refresh_time_cb(uv_timer_t *t) {
         return;
     }
 
-    if (clt->x509) {
-        clt->tls->set_own_cert(clt->tls, clt->x509->key, clt->x509->cert);
+    // a refresh presents what the TLS context holds: the session pair, applied when it was issued and kept there until
+    // a new login abandons it, otherwise the identity cert, set again here because it can be replaced in the meantime
+    if (clt->session_pair.cert != NULL) {
+        OIDC_LOG(DEBUG, "refresh presents the session certificate");
+    } else {
+        oidc_use_login_cert(clt);
     }
+    // a session cert that is due is rotated with this refresh
+    oidc_prepare_rotation(clt);
+
     OIDC_LOG(DEBUG, "refreshing OIDC token using refresh_token[%s]",
              json_object_get_string(clt->refresh_token.claims));
     tlsuv_http_set_url(&clt->http, token_url);
@@ -1185,11 +1384,17 @@ static void refresh_time_cb(uv_timer_t *t) {
         return;
     }
     tlsuv_http_req_header(req, HTTP_AUTHORIZATION, get_basic_auth_header(INTERNAL_CLIENT_ID));
-    tlsuv_http_req_form(req, 3, (tlsuv_http_pair[]) {
+    tlsuv_http_pair form[] = {
         {"client_id",     INTERNAL_CLIENT_ID},
         {"grant_type",    "refresh_token"},
         {"refresh_token", cstr_str(&clt->refresh_token.encoded)},
-    });
+        {"csr_pem",       clt->csr_pem}, // only counted below when a rotation is flagged
+    };
+    size_t form_len = 3;
+    if (clt->csr_rotate && clt->csr_pem != NULL) {
+        form_len++;
+    }
+    tlsuv_http_req_form(req, form_len, form);
 
     clt->refresh_req = req;
 }
@@ -1279,6 +1484,8 @@ ziti_auth_method_t *new_oidc_auth(uv_loop_t *l, const api_path *api, const char 
     cstr oidc_url = ziti_api_url(u, api->path);
     oidc_client_init(l, clt, cstr_str(&oidc_url), clt->tls);
     cstr_drop(&oidc_url);
+    // the SDK always asks for a session cert; a client that is used directly asks only if its field is set
+    clt->session_cert_enabled = true;
     return &clt->api;
 }
 
@@ -1348,6 +1555,12 @@ static void oidc_auth_dump(ziti_auth_method_t *self, int (*printer)(void *arg, c
             clt->configuring ? "true" : "false",
             clt->need_refresh ? "true" : "false",
             clt->refresh_failures);
+
+    printer(ctx, "\tsession cert requested[%s] presented[%s] csr[%s] rotation[%s]\n",
+            clt->session_cert_enabled ? "true" : "false",
+            clt->session_pair.cert != NULL ? "true" : "false",
+            clt->csr_pem ? "set" : "none",
+            clt->csr_rotate ? "pending" : "none");
 
     if (clt->auth_retry_until != 0 && clt->timer) {
         uint64_t now = uv_now(clt->timer->loop);

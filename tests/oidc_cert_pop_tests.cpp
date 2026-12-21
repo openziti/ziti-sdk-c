@@ -29,11 +29,20 @@
 #include <ziti/model_collections.h>
 #include <tlsuv/tlsuv.h>
 
+#include <catch2/generators/catch_generators.hpp>
+
+#include <cstdarg>
+#include <cstdio>
+#include <functional>
+
 namespace {
 
-// CSR_PEM is an opaque string to oidc.c
+// CSR_PEM is an opaque string to oidc.c. SESSION_CERT_PEM is deliberately NOT a parseable
+// certificate (oidc.c loads session_cert, so tests that need a real one use FAKE_CERT_PEM below)
 constexpr const char *CSR_PEM =
     "-----BEGIN CERTIFICATE REQUEST-----\nQUFBQQ==\n-----END CERTIFICATE REQUEST-----\n";
+constexpr const char *SESSION_CERT_PEM =
+    "-----BEGIN CERTIFICATE-----\nQkJCQg==\n-----END CERTIFICATE-----\n";
 
 // A self-signed throwaway, only ever handed to tls->load_cert() so that auth_cb()
 // picks the /oidc/login/cert leg. It is the cert of none of the keys the tests make, so
@@ -68,6 +77,11 @@ struct Events {
     std::string token;           // the token of the last OIDC_TOKEN_OK
     int tokens = 0;
     int failures = 0;
+    // the key and cert of every X509 credential the chains carried, in order. borrowed: they belong to the client,
+    // which frees a pair only after the callback that replaces it has returned
+    std::vector<zt_x509> certs;
+    // runs inside every OIDC_TOKEN_OK callback, after the chain was recorded
+    std::function<void(oidc_client_t *, const ziti_credential_t *)> inspect;
 };
 
 // Which credential the client presents. It decides which login leg auth_cb() picks:
@@ -124,9 +138,14 @@ struct PopClient {
         return oidc_client_start(&clt, [](oidc_client_t *c, enum oidc_status status, const void *data) {
             auto *e = (Events *) c->data;
             if (status == OIDC_TOKEN_OK) {
+                auto *chain = (const ziti_credential_t *) data;
                 e->log.push_back("token");
                 e->tokens++;
-                e->token = zt_credentials_token((const ziti_credential_t *) data);
+                e->token = zt_credentials_token(chain);
+                for (auto *cred = chain; cred != nullptr; cred = cred->next) {
+                    if (cred->type == ZITI_CRED_TYPE_X509) e->certs.push_back(cred->x509);
+                }
+                if (e->inspect) e->inspect(c, chain);
             } else if (status == OIDC_TOKEN_FAILED) {
                 e->log.push_back("failed");
                 e->failures++;
@@ -235,4 +254,419 @@ TEST_CASE("oidc-pop-token-callback-carries-the-credentials", "[oidc][oidc-pop]")
     c.pumpUntil([&] { return c.ev.tokens > 0; }, std::chrono::seconds(5));
     REQUIRE(c.ev.tokens == 1);
     CHECK(c.ev.token == FAKE_JWT);
+}
+
+namespace {
+
+// waits until the client has delivered `want` tokens
+void authAndRefresh(PopClient &c, int want) {
+    c.pumpUntil([&] { return c.ev.tokens == want; }, std::chrono::seconds(5));
+    REQUIRE(c.ev.tokens == want);
+}
+
+std::string csrOfLogin(const std::string &body) {
+    json_object *b = parseBody(body);
+    json_object *csr = json_object_object_get(b, "csrPem");
+    std::string out = csr ? json_object_get_string(csr) : "";
+    json_object_put(b);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("oidc-pop-login-generates-a-key-and-a-csr", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    auto logins = server.bodies(LOGIN_JWT_PATH);
+    REQUIRE(logins.size() == 1);
+    CHECK(csrOfLogin(logins[0]).find("BEGIN CERTIFICATE REQUEST") != std::string::npos);
+    CHECK(c.clt.pending_key != nullptr); // no cert came back: the key waits for the next login
+}
+
+TEST_CASE("oidc-pop-session-cert-arrives-as-a-pair-with-the-token", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueCerts(3600);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    // one callback, one chain: the token and the pair it is bound to, which the client keeps owning
+    CHECK(c.ev.token == FAKE_JWT);
+    REQUIRE(c.ev.certs.size() == 1);
+    CHECK(c.ev.certs[0].key != nullptr);
+    CHECK(c.ev.certs[0].cert != nullptr);
+    CHECK(c.clt.session_pair.key == c.ev.certs[0].key);
+    CHECK(c.clt.session_pair.cert == c.ev.certs[0].cert);
+
+    // the client presents it on its own TLS context from now on and keeps only what it needs to rotate it
+    CHECK(c.clt.pending_key == nullptr);
+    CHECK(c.clt.csr_pem == nullptr);
+    uv_timeval64_t now;
+    uv_gettimeofday(&now);
+    CHECK(c.clt.session_cert_rotate_at > now.tv_sec + 2300); // two thirds of the hour
+    CHECK(c.clt.session_cert_rotate_at < now.tv_sec + 2500);
+}
+
+TEST_CASE("oidc-pop-empty-session-cert-is-ignored", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.scriptToken("200 OK", std::string(R"({"access_token":")") + FAKE_JWT +
+                                 R"(","refresh_token":")" + FAKE_JWT + R"(","session_cert":""})");
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    CHECK(c.ev.certs.empty());
+    CHECK(c.clt.session_pair.cert == nullptr);
+    CHECK(c.clt.pending_key != nullptr); // still waiting for its cert
+}
+
+TEST_CASE("oidc-pop-unparseable-session-cert-is-dropped", "[oidc][oidc-pop]") {
+    // the token is still delivered: refusing it would turn a bad cert into a login loop
+    FakeEdgeEndpoint server;
+    server.setSessionCert(SESSION_CERT_PEM); // deliberately not a certificate
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    CHECK(c.ev.certs.empty());
+    CHECK(c.clt.session_pair.cert == nullptr);
+}
+
+TEST_CASE("oidc-pop-cert-for-another-key-is-dropped", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.setSessionCert(FAKE_CERT_PEM); // a good cert, but not for the key of the CSR
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    CHECK(c.ev.token == FAKE_JWT);
+    CHECK(c.ev.certs.empty());
+    CHECK(c.clt.session_pair.cert == nullptr);
+}
+
+TEST_CASE("oidc-pop-the-refresh-timer-wakes-for-the-rotation", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueCerts(60);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    // the token is good for decades, the cert for a minute: the next wake-up is two thirds into the cert's life
+    uint64_t due = uv_timer_get_due_in(c.clt.timer);
+    CHECK(due >= 35000);
+    CHECK(due <= 41000);
+}
+
+TEST_CASE("oidc-pop-a-due-rotation-sends-a-new-csr-and-delivers-the-new-pair", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueCerts(3600);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+    REQUIRE(c.ev.certs.size() == 1);
+
+    c.clt.session_cert_rotate_at = 1; // due long ago
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    authAndRefresh(c, 2);
+
+    auto tok = server.bodies(TOKEN_PATH); // [0] code exchange, [1] refresh
+    REQUIRE(tok.size() == 2);
+    CHECK(tok[1].find("csr_pem=") != std::string::npos);
+    // a form parser reads a bare '+' as a space, and the base64 of a CSR has them: the form goes out percent-encoded
+    // (tlsuv before v0.46.7 left '+' as it was)
+    CHECK(tok[1].find('+') == std::string::npos);
+    REQUIRE(c.ev.certs.size() == 2);
+    CHECK(c.ev.certs[1].key != c.ev.certs[0].key); // a new key for the new cert
+    CHECK(c.clt.session_pair.cert == c.ev.certs[1].cert);
+    CHECK_FALSE(c.clt.csr_rotate);                 // a successful response settles the rotation
+    CHECK(c.clt.session_cert_rotate_at > 1);       // and the next one is scheduled
+}
+
+TEST_CASE("oidc-pop-a-refresh-before-the-rotation-is-due-sends-no-csr", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueCerts(3600);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    authAndRefresh(c, 2);
+
+    auto tok = server.bodies(TOKEN_PATH);
+    REQUIRE(tok.size() == 2);
+    CHECK(tok[1].find("csr_pem=") == std::string::npos); // or the controller would mint a cert every cycle
+    // the cert in use is still presented, and chained with the new token: the same pair, not a new one
+    REQUIRE(c.ev.certs.size() == 2);
+    CHECK(c.ev.certs[1].cert == c.ev.certs[0].cert);
+    CHECK(c.ev.certs[1].key == c.ev.certs[0].key);
+    CHECK(c.clt.session_pair.cert == c.ev.certs[0].cert);
+}
+
+TEST_CASE("oidc-pop-rotation-without-cert-in-response", "[oidc][oidc-pop]") {
+    // the controller ignores csr_pem for sessions that are not cert-bound: the refresh succeeds with no
+    // session_cert, which must not look like a failure
+    FakeEdgeEndpoint server;
+    server.issueCerts(3600);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    server.issueCerts(0);
+    c.clt.session_cert_rotate_at = 1;
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    authAndRefresh(c, 2);
+
+    CHECK(c.ev.failures == 0);
+    REQUIRE(c.ev.certs.size() == 2);
+    CHECK(c.ev.certs[1].cert == c.ev.certs[0].cert); // the cert in use stays, and is chained again
+    CHECK_FALSE(c.clt.csr_rotate);
+    CHECK(c.clt.session_cert_rotate_at == 0); // gave up rotating
+    CHECK(c.clt.session_pair.cert == c.ev.certs[0].cert);
+}
+
+TEST_CASE("oidc-pop-failed-rotation-stays-pending", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueCerts(3600);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    server.scriptToken("503 Service Unavailable", R"({"error":"server_error"})");
+    c.clt.session_cert_rotate_at = 1;
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    c.pumpUntil([&] { return server.bodies(TOKEN_PATH).size() == 2; }, std::chrono::seconds(5));
+    REQUIRE(server.bodies(TOKEN_PATH).size() == 2);
+    c.pumpFor(std::chrono::milliseconds(200));
+
+    // transient failure: nobody was told, and the next refresh carries the CSR of the same key again
+    CHECK(c.ev.tokens == 1);
+    CHECK(c.ev.failures == 0);
+    CHECK(c.clt.csr_rotate);
+    CHECK(c.clt.pending_key != nullptr);
+}
+
+TEST_CASE("oidc-pop-a-restarted-login-submits-a-csr-for-a-new-key", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueCerts(3600);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    // a refresh that is rejected for good makes oidc.c restart the whole login itself; ziti.c is not involved
+    server.scriptToken("400 Bad Request", R"({"error":"invalid_grant"})");
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    c.pumpUntil([&] { return c.ev.tokens == 2; }, std::chrono::seconds(10));
+    REQUIRE(c.ev.tokens == 2);
+
+    auto logins = server.bodies(LOGIN_JWT_PATH);
+    REQUIRE(logins.size() == 2);
+    auto first = csrOfLogin(logins[0]);
+    auto second = csrOfLogin(logins[1]);
+    CHECK_FALSE(first.empty());
+    CHECK_FALSE(second.empty());
+    CHECK(first != second);          // the first key stayed with its cert, the new login has its own
+    REQUIRE(c.ev.certs.size() == 2);
+    CHECK(c.ev.certs[1].key != c.ev.certs[0].key);
+}
+
+namespace {
+// whether a delivered pair can still be used: ASan fails the test when the client freed it
+bool pairIsAlive(const zt_x509 &pair) {
+    char *pem = nullptr;
+    size_t len = 0;
+    bool alive = pair.cert->get_text(pair.cert) != nullptr && pair.key->to_pem(pair.key, &pem, &len) == 0 && len > 0;
+    free(pem);
+    return alive;
+}
+} // namespace
+
+TEST_CASE("oidc-pop-the-replaced-pair-is-alive-in-the-callback-that-replaces-it", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueCerts(3600);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+    REQUIRE(c.ev.certs.size() == 1);
+
+    // the second delivery replaces the first pair: whoever holds it (ztx's TLS contexts) is told about the new one
+    // by this very callback, so the old one must still be there
+    bool alive = false;
+    c.ev.inspect = [&](oidc_client_t *, const ziti_credential_t *) {
+        if (c.ev.certs.size() == 2) alive = pairIsAlive(c.ev.certs[0]);
+    };
+    c.clt.session_cert_rotate_at = 1; // due long ago
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    authAndRefresh(c, 2);
+
+    CHECK(alive);
+    REQUIRE(c.ev.certs.size() == 2);
+    CHECK(c.ev.certs[1].cert != c.ev.certs[0].cert);
+    // and it is freed once the callback has returned
+    CHECK(c.clt.retired_pair.cert == nullptr);
+    CHECK(c.clt.retired_pair.key == nullptr);
+}
+
+TEST_CASE("oidc-pop-an-abandoned-pair-is-retired-until-the-next-callback", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueCerts(3600);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+    REQUIRE(c.ev.certs.size() == 1);
+    const zt_x509 first = c.ev.certs[0];
+
+    // a refresh that is rejected for good restarts the whole login with a new key: the first pair is abandoned,
+    // but nobody was told yet, so it stays alive until the delivery for the new login has returned
+    bool alive = false;
+    const void *retired_in_callback = nullptr;
+    const void *held_in_callback = nullptr;
+    c.ev.inspect = [&](oidc_client_t *clt, const ziti_credential_t *) {
+        if (c.ev.certs.size() != 2) return;
+        alive = pairIsAlive(first);
+        retired_in_callback = clt->retired_pair.cert;
+        held_in_callback = clt->session_pair.cert;
+    };
+    server.scriptToken("400 Bad Request", R"({"error":"invalid_grant"})");
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    c.pumpUntil([&] { return c.ev.tokens == 2; }, std::chrono::seconds(10));
+    REQUIRE(c.ev.tokens == 2);
+
+    CHECK(alive);
+    CHECK(retired_in_callback == first.cert);
+    REQUIRE(c.ev.certs.size() == 2);
+    CHECK(held_in_callback == c.ev.certs[1].cert);
+    CHECK(c.clt.retired_pair.cert == nullptr); // freed after the callback returned
+}
+
+TEST_CASE("oidc-pop-close-does-not-read-the-lent-identity", "[oidc][oidc-pop]") {
+    // the identity cert is lent for the logins: a caller may let it go before it closes the client
+    // (tests/integ/oidc-tests.cpp does), so closing reads none of it, with a session pair to let go of or without
+    FakeEdgeEndpoint server;
+    bool with_pair = GENERATE(true, false);
+    if (with_pair) server.issueCerts(3600);
+    PopClient c(server, 3000, Creds::Cert);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+    CHECK((c.clt.session_pair.cert != nullptr) == with_pair);
+
+    auto *lent = new zt_x509{c.x509.key, c.x509.cert};
+    c.clt.x509 = lent;
+    delete lent; // ASan reports a read of it when ~PopClient closes the client
+}
+
+TEST_CASE("oidc-pop-the-identity-cert-is-chained-when-there-is-no-session-pair", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    PopClient c(server, 3000, Creds::Cert);
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    CHECK(c.ev.token == FAKE_JWT);
+    REQUIRE(c.ev.certs.size() == 1);
+    CHECK(c.ev.certs[0].key == c.x509.key);
+    CHECK(c.ev.certs[0].cert == c.x509.cert);
+    CHECK(c.clt.session_pair.cert == nullptr);
+}
+
+TEST_CASE("oidc-pop-an-identity-without-a-cert-chains-the-token-alone", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    PopClient c(server); // an ext token, no identity cert, no session cert requested
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+
+    CHECK(c.ev.token == FAKE_JWT);
+    CHECK(c.ev.certs.empty());
+}
+
+namespace {
+struct AuthLog {
+    int authenticated = 0;
+    std::string token;
+    bool has_cert = false; // the chain carried an X509 credential with a key and a cert
+};
+
+// collects what dump() prints
+int collectDump(void *arg, const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    static_cast<std::string *>(arg)->append(line);
+    return n;
+}
+} // namespace
+
+// an auth method made by new_oidc_auth asks for a session cert without being told to: that is what the SDK uses
+TEST_CASE("oidc-pop-the-auth-method-asks-for-a-session-cert", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueCerts(3600);
+
+    std::string json = R"({"path": "/oidc", "apiBaseUrls": [")" + server.url("") + R"("]})";
+    api_path api{};
+    REQUIRE(parse_api_path(&api, json.c_str(), json.size()) >= 0);
+
+    zt_x509 creds{};
+    uv_loop_t *loop = uv_loop_new();
+    // the endpoint is plain HTTP, so the CA is never used
+    ziti_auth_method_t *m = new_oidc_auth(loop, &api, FAKE_CERT_PEM, &creds);
+    REQUIRE(m != nullptr);
+
+    AuthLog out;
+    REQUIRE(m->set_ext_jwt(m, FAKE_JWT) == 0);
+    REQUIRE(m->start(m, [](void *ctx, ziti_auth_state state, const void *data) {
+        auto *o = (AuthLog *) ctx;
+        if (state == ZitiAuthStateFullyAuthenticated) {
+            auto *chain = (const ziti_credential_t *) data;
+            o->authenticated++;
+            o->token = zt_credentials_token(chain);
+            for (auto *cred = chain; cred != nullptr; cred = cred->next) {
+                if (cred->type == ZITI_CRED_TYPE_X509 && cred->x509.key != nullptr && cred->x509.cert != nullptr) {
+                    o->has_cert = true;
+                }
+            }
+        }
+    }, &out) == 0);
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (out.authenticated == 0 && std::chrono::steady_clock::now() < deadline) {
+        uv_run(loop, UV_RUN_NOWAIT);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    // one call carries the token and the pair it is bound to
+    CHECK(out.authenticated == 1);
+    CHECK(out.token == FAKE_JWT);
+    CHECK(out.has_cert);
+
+    auto logins = server.bodies(LOGIN_JWT_PATH);
+    REQUIRE(logins.size() == 1);
+    CHECK(csrOfLogin(logins[0]).find("BEGIN CERTIFICATE REQUEST") != std::string::npos);
+
+    std::string dump;
+    m->dump(m, collectDump, &dump);
+    CHECK(dump.find("session cert requested[true] presented[true]") != std::string::npos);
+
+    // the method owns the pair: freeing the method frees it
+    m->stop(m);
+    m->free(m);
+    for (int i = 0; i < 10 && uv_run(loop, UV_RUN_ONCE) != 0; i++) {}
+    uv_loop_delete(loop);
+    free_api_path(&api);
 }
