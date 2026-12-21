@@ -329,6 +329,18 @@ typedef enum _Ziti__EdgeClient__Pb__HeaderId {
    */
   ZITI__EDGE_CLIENT__PB__HEADER_ID__DirectE2EECircuitTokenHeader = 1042,
   /*
+   * Underlay addresses of the connection an SDK relays (tunnelers), as "ip:port" or "[ip]:port".
+   * The initiator pair is sent on Connect (local: the address the client connected to, remote:
+   * the client's address); the terminator pair on dial success (local and remote address of the
+   * connection to the server). The numbers equal the ctrl peer-data keys in
+   * ziti/common/ctrl_msg/messages.go: the router copies the values through unchanged, and the
+   * controller puts them in the circuit path shown in circuit events.
+   */
+  ZITI__EDGE_CLIENT__PB__HEADER_ID__TerminatorLocalAddress = 1110,
+  ZITI__EDGE_CLIENT__PB__HEADER_ID__TerminatorRemoteAddress = 1111,
+  ZITI__EDGE_CLIENT__PB__HEADER_ID__InitiatorLocalAddress = 1112,
+  ZITI__EDGE_CLIENT__PB__HEADER_ID__InitiatorRemoteAddress = 1113,
+  /*
    * xgress protocol headers, allocated just above the passthrough window
    */
   ZITI__EDGE_CLIENT__PB__HEADER_ID__XgCircuitId = 2256,

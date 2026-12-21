@@ -107,6 +107,11 @@ enum header_id {
     ConnectRequestIdHeader = ZITI__EDGE_CLIENT__PB__HEADER_ID__ConnectRequestId,
     RouterCapabilitiesHeader = ZITI__EDGE_CLIENT__PB__HEADER_ID__RouterCapabilities,
     HealthStatusHeader = ZITI__EDGE_CLIENT__PB__HEADER_ID__HealthStatus,
+    // underlay addresses of a relayed connection: initiator pair on Connect, terminator pair on dial success
+    TerminatorLocalAddressHeader = ZITI__EDGE_CLIENT__PB__HEADER_ID__TerminatorLocalAddress,
+    TerminatorRemoteAddressHeader = ZITI__EDGE_CLIENT__PB__HEADER_ID__TerminatorRemoteAddress,
+    InitiatorLocalAddressHeader = ZITI__EDGE_CLIENT__PB__HEADER_ID__InitiatorLocalAddress,
+    InitiatorRemoteAddressHeader = ZITI__EDGE_CLIENT__PB__HEADER_ID__InitiatorRemoteAddress,
 };
 
 typedef uint8_t connection_type_t;
