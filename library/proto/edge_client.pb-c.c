@@ -3653,7 +3653,7 @@ const ProtobufCEnumDescriptor ziti__edge_client__pb__content_type__descriptor =
   ziti__edge_client__pb__content_type__value_ranges,
   NULL,NULL,NULL,NULL   /* reserved[1234] */
 };
-static const ProtobufCEnumValue ziti__edge_client__pb__header_id__enum_values_by_number[51] =
+static const ProtobufCEnumValue ziti__edge_client__pb__header_id__enum_values_by_number[55] =
 {
   { "ZER0", "ZITI__EDGE_CLIENT__PB__HEADER_ID__ZER0", 0 },
   { "UUID", "ZITI__EDGE_CLIENT__PB__HEADER_ID__UUID", 128 },
@@ -3700,6 +3700,10 @@ static const ProtobufCEnumValue ziti__edge_client__pb__header_id__enum_values_by
   { "ServiceSubscriptionIndex", "ZITI__EDGE_CLIENT__PB__HEADER_ID__ServiceSubscriptionIndex", 1040 },
   { "DirectE2EEModeHeader", "ZITI__EDGE_CLIENT__PB__HEADER_ID__DirectE2EEModeHeader", 1041 },
   { "DirectE2EECircuitTokenHeader", "ZITI__EDGE_CLIENT__PB__HEADER_ID__DirectE2EECircuitTokenHeader", 1042 },
+  { "TerminatorLocalAddress", "ZITI__EDGE_CLIENT__PB__HEADER_ID__TerminatorLocalAddress", 1110 },
+  { "TerminatorRemoteAddress", "ZITI__EDGE_CLIENT__PB__HEADER_ID__TerminatorRemoteAddress", 1111 },
+  { "InitiatorLocalAddress", "ZITI__EDGE_CLIENT__PB__HEADER_ID__InitiatorLocalAddress", 1112 },
+  { "InitiatorRemoteAddress", "ZITI__EDGE_CLIENT__PB__HEADER_ID__InitiatorRemoteAddress", 1113 },
   { "XgCircuitId", "ZITI__EDGE_CLIENT__PB__HEADER_ID__XgCircuitId", 2256 },
   { "XgSequence", "ZITI__EDGE_CLIENT__PB__HEADER_ID__XgSequence", 2257 },
   { "XgFlags", "ZITI__EDGE_CLIENT__PB__HEADER_ID__XgFlags", 2258 },
@@ -3708,9 +3712,9 @@ static const ProtobufCEnumValue ziti__edge_client__pb__header_id__enum_values_by
   { "XgPayloadRaw", "ZITI__EDGE_CLIENT__PB__HEADER_ID__XgPayloadRaw", 2261 },
 };
 static const ProtobufCIntRange ziti__edge_client__pb__header_id__value_ranges[] = {
-{0, 0},{128, 1},{1000, 2},{2256, 45},{0, 51}
+{0, 0},{128, 1},{1000, 2},{1110, 45},{2256, 49},{0, 55}
 };
-static const ProtobufCEnumValueIndex ziti__edge_client__pb__header_id__enum_values_by_name[51] =
+static const ProtobufCEnumValueIndex ziti__edge_client__pb__header_id__enum_values_by_name[55] =
 {
   { "AppData", 13 },
   { "CallerId", 10 },
@@ -3728,6 +3732,8 @@ static const ProtobufCEnumValueIndex ziti__edge_client__pb__header_id__enum_valu
   { "ErrorCode", 16 },
   { "Flags", 12 },
   { "HealthStatus", 15 },
+  { "InitiatorLocalAddress", 47 },
+  { "InitiatorRemoteAddress", 48 },
   { "InspectRequestedValues", 33 },
   { "ListenerId", 23 },
   { "Precedence", 7 },
@@ -3746,6 +3752,8 @@ static const ProtobufCEnumValueIndex ziti__edge_client__pb__header_id__enum_valu
   { "SupportsPostureChecks", 34 },
   { "TerminatorIdentity", 8 },
   { "TerminatorIdentitySecret", 9 },
+  { "TerminatorLocalAddress", 45 },
+  { "TerminatorRemoteAddress", 46 },
   { "Timestamp", 17 },
   { "TraceError", 22 },
   { "TraceHopCount", 18 },
@@ -3754,12 +3762,12 @@ static const ProtobufCEnumValueIndex ziti__edge_client__pb__header_id__enum_valu
   { "TraceSourceRequestId", 21 },
   { "UUID", 1 },
   { "UseXgressToSdk", 30 },
-  { "XgCircuitId", 45 },
-  { "XgFlags", 47 },
-  { "XgPayloadRaw", 50 },
-  { "XgRTT", 49 },
-  { "XgRecvBufferSize", 48 },
-  { "XgSequence", 46 },
+  { "XgCircuitId", 49 },
+  { "XgFlags", 51 },
+  { "XgPayloadRaw", 54 },
+  { "XgRTT", 53 },
+  { "XgRecvBufferSize", 52 },
+  { "XgSequence", 50 },
   { "XgressAddress", 32 },
   { "XgressCtrlId", 31 },
   { "ZER0", 0 },
@@ -3771,11 +3779,11 @@ const ProtobufCEnumDescriptor ziti__edge_client__pb__header_id__descriptor =
   "HeaderId",
   "Ziti__EdgeClient__Pb__HeaderId",
   "ziti.edge_client.pb",
-  51,
+  55,
   ziti__edge_client__pb__header_id__enum_values_by_number,
-  51,
+  55,
   ziti__edge_client__pb__header_id__enum_values_by_name,
-  4,
+  5,
   ziti__edge_client__pb__header_id__value_ranges,
   NULL,NULL,NULL,NULL   /* reserved[1234] */
 };
