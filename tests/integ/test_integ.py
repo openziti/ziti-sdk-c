@@ -89,6 +89,14 @@ def test_identity(enrolled_identities, tmp_path, tag):
     run_catch_test(enrolled_identities, tmp_path, tag)
 
 
+@pytest.mark.require_ziti('>=2.0.0')
+@pytest.mark.requires_oidc
+def test_oidc_session_cert(enrolled_identities, tmp_path):
+    # the controller issues a session cert for the CSR of an OIDC login from 2.0.0 on. by name: the tag
+    # [session-cert] also holds session_cert_tests.cpp's case, which needs a service (test_session_cert.py)
+    run_catch_test(enrolled_identities, tmp_path, test="oidc-session-cert")
+
+
 def test_connect(client_identity, echo_server, test_service, tmp_path):
     env = dict()
     env['test_client']=client_identity['path']
