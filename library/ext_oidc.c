@@ -347,9 +347,14 @@ static void internal_config_cb(tlsuv_http_resp_t *r, const char * err, json_obje
 static int ext_oidc_client_configure(ext_oidc_client_t *clt, oidc_config_cb cb) {
     if (clt->request) return UV_EALREADY;
 
-    OIDC_LOG(DEBUG, "configuring provider[%s]", clt->signer_cfg.provider_url);
-    tlsuv_http_set_url(&clt->http, clt->signer_cfg.provider_url);
-    if (ziti_json_request(&clt->http, "GET", OIDC_CONFIG, internal_config_cb, clt) == NULL) {
+    // a closed client (its timer is gone) has no provider URL left, and its HTTP client takes no request
+    tlsuv_http_req_t *req = NULL;
+    if (clt->timer != NULL) {
+        OIDC_LOG(DEBUG, "configuring provider[%s]", clt->signer_cfg.provider_url);
+        tlsuv_http_set_url(&clt->http, clt->signer_cfg.provider_url);
+        req = ziti_json_request(&clt->http, "GET", OIDC_CONFIG, internal_config_cb, clt);
+    }
+    if (req == NULL) {
         // the client is closed: the configuration fails as one whose request the close cancelled, and the empty
         // object that marks a request in flight goes, as internal_config_cb drops it
         OIDC_LOG(ERROR, "OIDC provider configuration failed: %s", uv_strerror(UV_ECANCELED));
