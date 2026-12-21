@@ -1334,7 +1334,9 @@ static void refresh_cb(tlsuv_http_resp_t *http_resp, const char *err, json_objec
 
     clt->refresh_failures++;
     uint64_t delay = ext_oidc_refresh_delay(clt);
-    if (ziti_http_error_is_temporary(http_resp, resp) && delay > 0) {
+    // a success status without tokens to read (the body is not JSON) is no rejection of the refresh token
+    const bool no_tokens = http_resp->code / 100 == 2;
+    if ((no_tokens || ziti_http_error_is_temporary(http_resp, resp)) && delay > 0) {
         OIDC_LOG(WARN, "OIDC token refresh failed (%d/%s), attempt %d",
                  http_resp->code, err, clt->refresh_failures);
         OIDC_LOG(DEBUG, "scheduling token refresh retry in %" PRIu64 ".%03" PRIu64 " s",

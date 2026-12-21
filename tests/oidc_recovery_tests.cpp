@@ -402,6 +402,34 @@ TEST_CASE("ext-oidc-refresh-request-identifies-the-client-in-the-form-only", "[o
     close_ext_client(loop, &clt);
 }
 
+// A refresh answered with a success status but no tokens to read (the body is not JSON) got the client no token, and
+// the provider did not reject the refresh token either: the refresh is tried again, as after a transport error. It used
+// to drop the tokens and restart the login, which sends the user back to the provider to sign in.
+TEST_CASE("ext-oidc-refresh-retries-a-success-status-without-tokens", "[oidc]") {
+    FakeTokenEndpoint server;
+    server.hang = false;
+    server.setBody("not json");
+
+    uv_loop_t *loop = uv_loop_new();
+    ext_oidc_client_t clt{};
+    ExtResult result;
+    init_ext_client(loop, &clt, "http://127.0.0.1:1/oidc", &result);
+    set_logged_in(&clt, server);
+
+    REQUIRE(ext_oidc_client_refresh(&clt) == 0);
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (clt.refresh_failures == 0 && result.calls == 0 && std::chrono::steady_clock::now() < deadline) {
+        uv_run(loop, UV_RUN_NOWAIT);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+
+    CHECK(result.calls == 0);   // the login was not restarted
+    CHECK(clt.refresh_failures == 1);
+    CHECK(uv_is_active((uv_handle_t *) clt.timer));   // the next refresh is scheduled
+
+    close_ext_client(loop, &clt);
+}
+
 TEST_CASE("ext-oidc-start-requests-the-configuration-again-after-a-failure", "[oidc]") {
     // a configuration without endpoints is a failure
     FakeTokenEndpoint server;
