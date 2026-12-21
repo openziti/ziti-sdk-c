@@ -1048,8 +1048,7 @@ static void oidc_refresh_cb(tlsuv_http_resp_t *http_resp, const char *err, json_
     assert(clt->refresh_req == http_resp->req);
     clt->refresh_req = NULL;
 
-    if (http_resp->code == 200) {
-        assert(resp != NULL);
+    if (http_resp->code == 200 && resp != NULL) {
         OIDC_LOG(DEBUG,  "token refresh success");
         clt->refresh_failures = 0;
         oidc_client_set_tokens(clt, resp);
@@ -1073,7 +1072,9 @@ static void oidc_refresh_cb(tlsuv_http_resp_t *http_resp, const char *err, json_
 
     clt->refresh_failures++;
     uint64_t delay = oidc_refresh_delay(clt);
-    if (ziti_http_error_is_temporary(http_resp, resp) && delay > 0) {
+    // a success status without tokens to read (the body is not JSON) is no rejection of the refresh token
+    const bool no_tokens = http_resp->code / 100 == 2;
+    if ((no_tokens || ziti_http_error_is_temporary(http_resp, resp)) && delay > 0) {
         OIDC_LOG(WARN, "OIDC token refresh failed (%d/%s), attempt %d",
                  http_resp->code, err, clt->refresh_failures);
 

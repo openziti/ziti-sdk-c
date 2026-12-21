@@ -153,9 +153,9 @@ public:
     }
 
     // as scriptAuthorizeFailure, but for the token endpoint (a refresh, and the last leg of a login)
-    void scriptTokenFailure(const std::string &statusLine) {
+    void scriptTokenFailure(const std::string &statusLine, const std::string &body = "", const Headers &headers = {}) {
         std::lock_guard<std::mutex> lock(mu_);
-        token_script_.push_back({statusLine, "", {}});
+        token_script_.push_back({statusLine, body, headers});
     }
 
     // milliseconds between the Nth and (N+1)th authorize request
@@ -632,6 +632,27 @@ TEST_CASE("oidc-auth-does-not-retry-permanent-failure", "[oidc]") {
 
     c.pumpFor(std::chrono::milliseconds(500));
     CHECK(server.authorize_count.load() == 1);
+}
+
+// A refresh answered with a success status but no tokens to read (the body is not JSON) did not get the client a token,
+// and the controller did not reject the refresh token either: the refresh is tried again, as after a transport error.
+// It used to end the authentication for good, with "access_token was not provided" and no refresh scheduled (GH-1308).
+TEST_CASE("oidc-refresh-retries-a-success-status-without-tokens", "[oidc][GH-1308]") {
+    FakeOidcEndpoint server;
+    TestClient c(server, 60000);
+    REQUIRE(c.start() == 0);
+    c.pumpUntil([&] { return c.result.calls > 0; }, std::chrono::seconds(5));
+    REQUIRE(c.result.calls == 1);
+    REQUIRE(c.result.status == OIDC_TOKEN_OK);
+
+    server.scriptTokenFailure("200 OK", "not json", {{"Content-Type", "application/json"}});
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    c.pumpUntil([&] { return c.clt.refresh_failures == 1 || c.result.calls > 1; }, std::chrono::seconds(5));
+
+    CHECK(c.result.calls == 1);   // the application was told nothing
+    CHECK(c.clt.refresh_failures == 1);
+    CHECK(uv_is_active((const uv_handle_t *) c.clt.timer));   // the next refresh is scheduled
+    CHECK(server.authorize_count.load() == 1);   // and it is a refresh, not a new login
 }
 
 // The bug this whole change exists for: a just-enrolled identity has not reached

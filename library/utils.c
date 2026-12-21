@@ -789,6 +789,10 @@ static void json_body_cb(tlsuv_http_req_t *r, char *body, ssize_t len) {
     }
 
     if (len > 0) {
+        // the object is whole at its closing brace: what comes after it in the body (the newline of Go's json.Encoder,
+        // in a piece of its own) is not another document, and must not replace it
+        if (jctx->resp != NULL) return;
+
         jctx->resp = json_tokener_parse_ex(jctx->json_parser, body, (int) len);
         int err = json_tokener_get_error(jctx->json_parser);
         if (jctx->resp != NULL || err == json_tokener_continue) return;
