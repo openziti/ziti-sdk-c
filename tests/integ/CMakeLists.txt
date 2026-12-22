@@ -121,9 +121,11 @@ if (Python3_EXECUTABLE)
                 ERROR_VARIABLE _venv_err
                 OUTPUT_VARIABLE _venv_out
         )
-        message(NOTICE "venv output: ${_venv_out}")
-        message(NOTICE "venv error: ${_venv_err}")
-        message(NOTICE "venv return code: ${_venv_rc}")
+        if (NOT _venv_rc EQUAL 0)
+            message(NOTICE "venv output: ${_venv_out}")
+            message(NOTICE "venv error: ${_venv_err}")
+            message(WARNING "creating the pytest venv failed[${_venv_rc}]")
+        endif ()
     endif ()
     find_program(PIP_EXECUTABLE NAMES pip3 pip PATHS "${INTEG_VENV_DIR}/bin" "${INTEG_VENV_DIR}/Scripts" NO_DEFAULT_PATH)
     message(NOTICE "pip: ${PIP_EXECUTABLE}")
@@ -134,11 +136,10 @@ if (Python3_EXECUTABLE)
             ERROR_VARIABLE _pip_err
             OUTPUT_VARIABLE _pip_out
     )
-    message(NOTICE "pip output: ${_pip_out}")
-    message(NOTICE "pip error: ${_pip_err}")
-    message(NOTICE "pip return code: ${_pip_rc}")
     if (NOT _pip_rc EQUAL 0)
-        message(WARNING "pip install pytest failed: pytest-based integration testing is not enabled")
+        message(NOTICE "pip output: ${_pip_out}")
+        message(NOTICE "pip error: ${_pip_err}")
+        message(WARNING "pip install pytest failed[${_pip_rc}]: pytest-based integration testing is not enabled")
     endif ()
 
     find_program(PYTEST_EXECUTABLE NAMES pytest PATHS "${INTEG_VENV_DIR}/bin" "${INTEG_VENV_DIR}/Scripts" NO_DEFAULT_PATH)
@@ -159,7 +160,7 @@ if (Python3_EXECUTABLE)
             file(GENERATE OUTPUT "${run_data_dir}/env.$<CONFIG>"
                     INPUT ${CMAKE_CURRENT_BINARY_DIR}/${test_name}-env.in)
             add_test(NAME ${test_name}
-                    COMMAND ${PYTEST_EXECUTABLE} -v --setup-show
+                    COMMAND ${PYTEST_EXECUTABLE} -v
                     --basetemp ${run_data_dir}/temp
                     --envfile ${run_data_dir}/env.$<CONFIG>
                     --junitxml=${run_data_dir}/TEST-integration-tests.xml
