@@ -1313,11 +1313,11 @@ static void refresh_cb(tlsuv_http_resp_t *http_resp, const char *err, json_objec
     assert(clt->refresh_req == http_resp->req);
     clt->refresh_req = NULL;
 
-    if (http_resp->code == 200 && resp != NULL) {
+    if (http_resp->code == 200 && json_object_is_type(resp, json_type_object)) {
         OIDC_LOG(DEBUG,  "token refresh success");
         clt->refresh_failures = 0;
         // RFC 6749 section 6: the response may omit refresh_token, the one that was sent stays in use
-        if (json_object_is_type(resp, json_type_object) && json_object_object_get(resp, "refresh_token") == NULL) {
+        if (json_object_object_get(resp, "refresh_token") == NULL) {
             json_object *sent = json_object_object_get(clt->tokens, "refresh_token");
             if (sent != NULL) {
                 json_object_object_add(resp, "refresh_token", json_object_get(sent));
@@ -1334,7 +1334,9 @@ static void refresh_cb(tlsuv_http_resp_t *http_resp, const char *err, json_objec
 
     clt->refresh_failures++;
     uint64_t delay = ext_oidc_refresh_delay(clt);
-    if (ziti_http_error_is_temporary(http_resp, resp) && delay > 0) {
+    // a success status without tokens to read (the body is not a JSON object) is no rejection of the refresh token
+    const bool no_tokens = http_resp->code / 100 == 2;
+    if ((no_tokens || ziti_http_error_is_temporary(http_resp, resp)) && delay > 0) {
         OIDC_LOG(WARN, "OIDC token refresh failed (%d/%s), attempt %d",
                  http_resp->code, err, clt->refresh_failures);
         OIDC_LOG(DEBUG, "scheduling token refresh retry in %" PRIu64 ".%03" PRIu64 " s",
