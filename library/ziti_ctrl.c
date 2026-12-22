@@ -145,10 +145,23 @@ static void ctrl_body_cb(tlsuv_http_req_t *req, char *b, ssize_t len);
 static tlsuv_http_req_t *
 start_request(tlsuv_http_t *http, const char *method, const char *path, tlsuv_http_resp_cb cb, struct ctrl_resp *resp) {
     ziti_controller *ctrl = resp->ctrl;
-    ctrl->active_reqs++;
     uv_gettimeofday(&resp->start);
     CTRL_LOG(DEBUG, "starting %s[%s]", method, path);
-    return tlsuv_http_req(http, method, path, cb, resp);
+    // a closed client (or none, after ziti_ctrl_close) starts no request: it fails now, as the close fails the
+    // requests it cancels, and `resp` is gone when this returns
+    tlsuv_http_req_t *req = http ? tlsuv_http_req(http, method, path, cb, resp) : NULL;
+    if (req == NULL) {
+        CTRL_LOG(DEBUG, "%s[%s] not started: the client is closed", method, path);
+        ziti_error err = {
+                .err = ZITI_DISABLED,
+                .code = (char *) ziti_errorstr(ZITI_DISABLED),
+                .message = (char *) uv_strerror(UV_ECANCELED),
+        };
+        (resp->ctrl_cb ? resp->ctrl_cb : ctrl_default_cb)(NULL, &err, resp);
+        return NULL;
+    }
+    ctrl->active_reqs++;
+    return req;
 }
 
 static const char *find_header(tlsuv_http_resp_t *r, const char *name) {
@@ -475,6 +488,14 @@ static void ctrl_service_cb(ziti_service **services, ziti_error *e, struct ctrl_
 
 static void free_body_cb(tlsuv_http_req_t * UNUSED(req), char *body, ssize_t UNUSED(len)) {
     free(body);
+}
+
+// `body` (allocated) is the request's from here: if the request does not take it (there is none, its client being
+// closed), it is freed now
+static void ctrl_req_body(tlsuv_http_req_t *req, char *body, size_t len) {
+    if (tlsuv_http_req_data(req, body, len, free_body_cb) != 0) {
+        free(body);
+    }
 }
 
 static void ctrl_body_cb(tlsuv_http_req_t *req, char *b, ssize_t len) {
@@ -1036,7 +1057,7 @@ void ziti_ctrl_create_session(
     resp->ctrl = ctrl;
     tlsuv_http_req_t *req = start_request(ctrl->client, "POST", "/sessions", ctrl_resp_cb, resp);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
-    tlsuv_http_req_data(req, content, len, free_body_cb);
+    ctrl_req_body(req, content, len);
 }
 
 void
@@ -1058,14 +1079,14 @@ ziti_ctrl_enroll(ziti_controller *ctrl, ziti_enrollment_method method, const cha
 
     if (csr_copy) {
         tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, TEXT_PLAIN);
-        tlsuv_http_req_data(req, csr_copy, strlen(csr_copy), free_body_cb);
+        ctrl_req_body(req, csr_copy, strlen(csr_copy));
     } else {
         tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
         if (name != NULL) {
             ziti_identity id = {.name = name};
             size_t body_len;
             char *body = ziti_identity_to_json(&id, MODEL_JSON_COMPACT, &body_len);
-            tlsuv_http_req_data(req, body, body_len, free_body_cb);
+            ctrl_req_body(req, body, body_len);
         }
     }
 }
@@ -1087,7 +1108,7 @@ void ziti_pr_post(ziti_controller *ctrl, char *body, size_t body_len,
     tlsuv_http_req_t *req = start_request(ctrl->client, "POST", "/posture-response", ctrl_resp_cb, resp);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
     char *copy = strdup(body);
-    tlsuv_http_req_data(req, copy, body_len, free_body_cb);
+    ctrl_req_body(req, copy, body_len);
 }
 
 void ziti_pr_post_bulk(ziti_controller *ctrl, char *body, size_t body_len,
@@ -1099,7 +1120,7 @@ void ziti_pr_post_bulk(ziti_controller *ctrl, char *body, size_t body_len,
     tlsuv_http_req_t *req = start_request(ctrl->client, "POST", "/posture-response-bulk", ctrl_resp_cb, resp);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
     char *copy = strdup(body);
-    tlsuv_http_req_data(req, copy, body_len, free_body_cb);
+    ctrl_req_body(req, copy, body_len);
 }
 
 static void ctrl_paging_req(struct ctrl_resp *resp) {
@@ -1156,7 +1177,7 @@ void ziti_ctrl_post_mfa_verify(ziti_controller *ctrl, const char *code, void(*cb
     struct ctrl_resp *resp = MAKE_RESP(ctrl, cb, NULL, ctx);
     tlsuv_http_req_t *req = start_request(ctrl->client, "POST", "/current-identity/mfa/verify", ctrl_resp_cb, resp);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
-    tlsuv_http_req_data(req, body, body_len, free_body_cb);
+    ctrl_req_body(req, body, body_len);
 }
 
 void ziti_ctrl_get_mfa_recovery_codes(ziti_controller *ctrl, const char *code, void(*cb)(ziti_mfa_recovery_codes *, const ziti_error *, void *), void *ctx) {
@@ -1181,7 +1202,7 @@ void ziti_ctrl_post_mfa_recovery_codes(ziti_controller *ctrl, const char *code, 
     tlsuv_http_req_t *req = start_request(ctrl->client, "POST", "/current-identity/mfa/recovery-codes", ctrl_resp_cb,
                                           resp);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
-    tlsuv_http_req_data(req, body, body_len, free_body_cb);
+    ctrl_req_body(req, body, body_len);
 }
 
 void ziti_ctrl_get_totp_token(ziti_controller *ctrl, const char *code,
@@ -1196,7 +1217,7 @@ void ziti_ctrl_get_totp_token(ziti_controller *ctrl, const char *code,
     size_t body_len;
     char *body = ziti_mfa_code_req_to_json(&mfa, MODEL_JSON_COMPACT, &body_len);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
-    tlsuv_http_req_data(req, body, body_len, free_body_cb);
+    ctrl_req_body(req, body, body_len);
 }
 
 void ziti_ctrl_extend_cert_authenticator(ziti_controller *ctrl, const char *authenticatorId, const char *csr, void(*cb)(ziti_extend_cert_authenticator_resp*, const ziti_error *, void *), void *ctx) {
@@ -1215,7 +1236,7 @@ void ziti_ctrl_extend_cert_authenticator(ziti_controller *ctrl, const char *auth
 
     tlsuv_http_req_t *req = start_request(ctrl->client, "POST", path, ctrl_resp_cb, resp);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
-    tlsuv_http_req_data(req, body, body_len, free_body_cb);
+    ctrl_req_body(req, body, body_len);
 }
 
 void ziti_ctrl_verify_extend_cert_authenticator(ziti_controller *ctrl, const char *authenticatorId, const char *client_cert, void(*cb)(void *, const ziti_error *, void *), void *ctx) {
@@ -1234,7 +1255,7 @@ void ziti_ctrl_verify_extend_cert_authenticator(ziti_controller *ctrl, const cha
 
     tlsuv_http_req_t *req = start_request(ctrl->client, "POST", path, ctrl_resp_cb, resp);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
-    tlsuv_http_req_data(req, body, body_len, free_body_cb);
+    ctrl_req_body(req, body, body_len);
 }
 
 void ziti_ctrl_create_api_certificate(ziti_controller *ctrl, const char *csr_pem,
@@ -1255,7 +1276,7 @@ void ziti_ctrl_create_api_certificate(ziti_controller *ctrl, const char *csr_pem
 
     tlsuv_http_req_t *req = start_request(ctrl->client, "POST", path, ctrl_resp_cb, resp);
     tlsuv_http_req_header(req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
-    tlsuv_http_req_data(req, body, body_len, free_body_cb);
+    ctrl_req_body(req, body, body_len);
 }
 
 static struct ctrl_resp *prepare_resp(ziti_controller *ctrl, ctrl_resp_cb_t cb, body_parse_fn parser, void *ctx) {
@@ -1283,7 +1304,7 @@ void ziti_ctrl_enroll_token(ziti_controller *ctrl, const char *token, const char
         json_object_object_add(body, "clientCsr", json_object_new_string(csr));
     }
     char *body_str = strdup(json_object_to_json_string(body));
-    tlsuv_http_req_data(req, body_str, strlen(body_str), free_body_cb);
+    ctrl_req_body(req, body_str, strlen(body_str));
 
     json_object_put(body);
     cstr_drop(&auth_header);

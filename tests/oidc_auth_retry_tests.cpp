@@ -1225,3 +1225,18 @@ TEST_CASE("oidc-server-errors-with-nowhere-to-go-ask-for-a-controller-once-per-r
     CHECK(c.states.size() == 1);
     CHECK(std::string(cstr_str(&c.client()->provider_url)) == a.url("/oidc"));
 }
+
+// A closed client starts no request: a login started on one fails at once, through the callback, and leaves no
+// request behind (tlsuv #441: tlsuv_http_req() gives NULL on a closed client).
+TEST_CASE("oidc-login-started-on-a-closed-client-fails-at-once", "[oidc]") {
+    FakeOidcEndpoint server;
+    TestClient c(server, 0);
+    REQUIRE(oidc_client_close(&c.clt, [](oidc_client_t *) {}) == 0);
+
+    c.start();
+
+    CHECK(c.result.calls == 1);
+    CHECK(c.result.status == OIDC_TOKEN_FAILED);
+    CHECK(c.clt.request == nullptr);
+    CHECK(server.authorize_count.load() == 0);
+}

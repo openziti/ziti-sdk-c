@@ -278,7 +278,12 @@ int oidc_client_configure(oidc_client_t *clt, oidc_config_cb cb) {
 
     OIDC_LOG(DEBUG, "configuring provider[%s]", cstr_str(&clt->provider_url));
     tlsuv_http_set_url(&clt->http, cstr_str(&clt->provider_url));
-    ziti_json_request(&clt->http, "GET", OIDC_CONFIG, internal_config_cb, clt);
+    if (ziti_json_request(&clt->http, "GET", OIDC_CONFIG, internal_config_cb, clt) == NULL) {
+        // the client is closed: the configuration fails as one whose request the close cancelled
+        clt->configuring = false;
+        clt->config_cb = NULL;
+        if (cb) cb(clt, UV_ECANCELED, uv_strerror(UV_ECANCELED));
+    }
     return 0;
 }
 
@@ -618,6 +623,10 @@ static void request_token(auth_req *req, const char *auth_code) {
     OIDC_LOG(INFO, "requesting token path[%s] auth[%s]", token_url, auth_code);
     tlsuv_http_set_url(&clt->http, token_url);
     tlsuv_http_req_t *token_req = ziti_json_request(&clt->http, "POST", NULL, token_cb, req);
+    if (token_req == NULL) {
+        failed_auth_req(req, NULL, NULL, strerror(ECANCELED));
+        return;
+    }
     tlsuv_http_pair form[] = {
             {"state",         req->state},
             {"code",          auth_code},
@@ -703,7 +712,9 @@ static void login_cb(tlsuv_http_resp_t *http_resp, const char *err, json_object 
         struct tlsuv_url_s uri;
         tlsuv_parse_url(&uri, redirect);
         tlsuv_http_set_path_prefix(&req->clt->http, NULL);
-        tlsuv_http_req(&req->clt->http, "GET", uri.path, code_cb, req);
+        if (tlsuv_http_req(&req->clt->http, "GET", uri.path, code_cb, req) == NULL) {
+            failed_auth_req(req, NULL, NULL, strerror(ECANCELED));
+        }
     } else {
         failed_auth_req(req, http_resp, body, http_resp->status);
     }
@@ -722,6 +733,10 @@ static void free_body_cb(tlsuv_http_req_t * UNUSED(req), char *body, ssize_t UNU
 static tlsuv_http_req_t *start_login_req(oidc_client_t *clt, auth_req *req, const char *path) {
     tlsuv_http_set_path_prefix(&clt->http, NULL);
     tlsuv_http_req_t *login_req = ziti_json_request(&clt->http, "POST", path, login_cb, req);
+    if (login_req == NULL) {
+        failed_auth_req(req, NULL, NULL, strerror(ECANCELED));
+        return NULL;
+    }
     HTTP_REQ_QUERY(login_req, { "id", cstr_str(&req->id) });
     oidc_apply_auth(clt, login_req);
     tlsuv_http_req_header(login_req, HTTP_CONTENT_TYPE, APPLICATION_JSON);
@@ -818,6 +833,10 @@ int oidc_client_start(oidc_client_t *clt, oidc_token_cb cb) {
     int rc = tlsuv_http_set_url(&clt->http, auth_url);
     if (rc == 0) {
         tlsuv_http_req_t *http_req = ziti_json_request(&clt->http, "POST", NULL, auth_cb, req);
+        if (http_req == NULL) {
+            failed_auth_req(req, NULL, NULL, strerror(ECANCELED));
+            return 0;
+        }
         rc = HTTP_REQ_QUERY(http_req,
                             {"client_id",             INTERNAL_CLIENT_ID},
                             {"scope",                 INTERNAL_SCOPES},
@@ -828,6 +847,10 @@ int oidc_client_start(oidc_client_t *clt, oidc_token_cb cb) {
                             {"state",                 req->state},
                             {"audience",              "openziti"},
         );
+    } else if (clt->close_cb) {
+        // a closed client takes no URL and starts no request: the flow fails as one whose request the close cancelled
+        failed_auth_req(req, NULL, NULL, strerror(ECANCELED));
+        return 0;
     } else {
         OIDC_LOG(ERROR, AUTH_EP "[%s] is an invalid URL", auth_url);
     }
@@ -853,11 +876,15 @@ static void on_totp(tlsuv_http_resp_t *resp, void *ctx) {
     int code = resp->code / 100;
     if (code == 3) {
         clt->token_cb(req->clt, OIDC_TOTP_SUCCESS, NULL);
+        // a client closed by the callback has failed and freed the request
+        if (clt->close_cb) return;
         req->totp = false;
         const char *redirect = tlsuv_http_resp_header(resp, HTTP_LOCATION);
         struct tlsuv_url_s uri;
         tlsuv_parse_url(&uri, redirect);
-        tlsuv_http_req(&clt->http, "GET", uri.path, code_cb, req);
+        if (tlsuv_http_req(&clt->http, "GET", uri.path, code_cb, req) == NULL) {
+            failed_auth_req(req, NULL, NULL, strerror(ECANCELED));
+        }
     } else if (code == 4) {
         OIDC_LOG(WARN, "totp failed: %s", resp->status);
         clt->token_cb(clt, OIDC_TOTP_FAILED, NULL);
@@ -922,6 +949,10 @@ int oidc_client_mfa(oidc_client_t *clt, const char *code) {
 
     tlsuv_http_set_path_prefix(&clt->http, NULL);
     tlsuv_http_req_t *r = tlsuv_http_req(&clt->http, "POST", LOGIN_TOTP, on_totp, req);
+    if (r == NULL) {
+        OIDC_LOG(ERROR, "client is closed");
+        return UV_ECANCELED;
+    }
     tlsuv_http_req_form(r, 2, (tlsuv_http_pair[]){
             {"id", cstr_str(&req->id)},
             {"code", code},
@@ -1139,6 +1170,11 @@ static void refresh_time_cb(uv_timer_t *t) {
              json_object_get_string(clt->refresh_token.claims));
     tlsuv_http_set_url(&clt->http, token_url);
     tlsuv_http_req_t *req = ziti_json_request(&clt->http, "POST", NULL, oidc_refresh_cb, clt);
+    if (req == NULL) {
+        OIDC_LOG(DEBUG, "OIDC token refresh was canceled: the client is closed");
+        clt->refresh_req = NULL;
+        return;
+    }
     tlsuv_http_req_header(req, HTTP_AUTHORIZATION, get_basic_auth_header(INTERNAL_CLIENT_ID));
     tlsuv_http_req_form(req, 3, (tlsuv_http_pair[]) {
         {"client_id",     INTERNAL_CLIENT_ID},
@@ -1385,6 +1421,11 @@ static int oidc_totp_enroll(ziti_auth_method_t *self,
     er->ctx = ctx;
     
     tlsuv_http_req_t *totp_enroll_req = ziti_json_request(&clt->http, "POST", LOGIN_TOTP_ENROLL, oidc_totp_enroll_cb, er);
+    if (totp_enroll_req == NULL) {
+        OIDC_LOG(ERROR, "client is closed");
+        free(er);
+        return ZITI_DISABLED;
+    }
     tlsuv_http_req_form(totp_enroll_req, 1, form);
     return 0;
 }
@@ -1426,6 +1467,11 @@ static int oidc_totp_verify(ziti_auth_method_t *self, const char *code, void (*c
     vr->ctx = ctx;
 
     tlsuv_http_req_t *req = ziti_json_request(&clt->http, "POST", LOGIN_TOTP_VERIFY, oidc_totp_verify_cb, vr);
+    if (req == NULL) {
+        OIDC_LOG(ERROR, "client is closed");
+        free(vr);
+        return ZITI_DISABLED;
+    }
     tlsuv_http_req_form(req, 2, form);
 
     return 0;

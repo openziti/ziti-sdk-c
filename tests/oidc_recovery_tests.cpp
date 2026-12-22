@@ -425,3 +425,20 @@ TEST_CASE("ext-oidc-start-requests-the-configuration-again-after-a-failure", "[o
 
     close_ext_client(loop, &clt);
 }
+
+// A closed client starts no request (tlsuv #441): a start that has to fetch the configuration first fails it at once,
+// and leaves no configuration in flight that the next start would wait for.
+TEST_CASE("ext-oidc-start-on-a-closed-client-fails-the-configuration-at-once", "[ext-oidc][cancel]") {
+    uv_loop_t *loop = uv_loop_new();
+    ext_oidc_client_t clt{};
+    ExtResult result;
+    init_ext_client(loop, &clt, "http://127.0.0.1:1", &result);
+    REQUIRE(ext_oidc_client_close(&clt, [](ext_oidc_client_t *) {}) == 0);
+
+    ext_oidc_client_start(&clt, ext_result_cb);
+
+    CHECK(result.calls == 1);
+    CHECK(result.status == EXT_OIDC_CONFIG_FAILED);
+    CHECK(clt.config == nullptr);
+    close_ext_client(loop, &clt);
+}
