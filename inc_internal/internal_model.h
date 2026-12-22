@@ -92,7 +92,10 @@ XX(typ, model_string, none, typ, __VA_ARGS__)
 XX(RS256, __VA_ARGS__) \
 XX(ES256, __VA_ARGS__) \
 XX(ES384, __VA_ARGS__) \
-XX(ES512, __VA_ARGS__)
+XX(ES512, __VA_ARGS__) \
+XX(ML_DSA_44, "ML-DSA-44", __VA_ARGS__) \
+XX(ML_DSA_65, "ML-DSA-65", __VA_ARGS__) \
+XX(ML_DSA_87, "ML-DSA-87", __VA_ARGS__)
 
 
 #define ZITI_ENROLLMENT_METHOD(XX, ...) \
@@ -358,6 +361,12 @@ DECLARE_MODEL(ziti_ctrl_version, ZITI_CTRL_VERSION_MODEL)
 DECLARE_MODEL(totp_token, TOTP_TOKEN_MODEL)
 
 int parse_enrollment_jwt(const char *token, ziti_enrollment_jwt_header *zejh, ziti_enrollment_jwt *zej, char **sig, size_t *sig_len);
+
+struct tlsuv_certificate_s;
+// checks the signature of an enrollment JWT (`token`, signed with `alg`) against the controller's certificate;
+// 0 when it verifies
+int verify_enrollment_jwt(const struct tlsuv_certificate_s *cert, jwt_sig_method alg,
+                          const char *token, const char *sig, size_t sig_len);
 
 #ifdef __cplusplus
 }
