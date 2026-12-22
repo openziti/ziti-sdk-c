@@ -37,6 +37,7 @@
 // response - modeling a silent network partition healing.
 
 #include "catch2_includes.hpp"
+#include <catch2/generators/catch_generators.hpp>
 
 #include "ext_oidc.h"
 #include "oidc.h"
@@ -402,13 +403,16 @@ TEST_CASE("ext-oidc-refresh-request-identifies-the-client-in-the-form-only", "[o
     close_ext_client(loop, &clt);
 }
 
-// A refresh answered with a success status but no tokens to read (the body is not JSON) got the client no token, and
-// the provider did not reject the refresh token either: the refresh is tried again, as after a transport error. It used
-// to drop the tokens and restart the login, which sends the user back to the provider to sign in.
+// A refresh answered with a success status but no tokens to read (the body is not JSON, or JSON that is not an object)
+// got the client no token, and the provider did not reject the refresh token either: the refresh is tried again, as
+// after a transport error. It used to drop the tokens and restart the login, which sends the user back to the provider
+// to sign in; JSON that is not an object even took the place of the stored tokens and failed the authentication.
 TEST_CASE("ext-oidc-refresh-retries-a-success-status-without-tokens", "[oidc]") {
+    const std::string body = GENERATE(std::string("not json"), std::string("[]"), std::string(R"("ok")"));
+    CAPTURE(body);
     FakeTokenEndpoint server;
     server.hang = false;
-    server.setBody("not json");
+    server.setBody(body);
 
     uv_loop_t *loop = uv_loop_new();
     ext_oidc_client_t clt{};

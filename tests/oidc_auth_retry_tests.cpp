@@ -634,10 +634,13 @@ TEST_CASE("oidc-auth-does-not-retry-permanent-failure", "[oidc]") {
     CHECK(server.authorize_count.load() == 1);
 }
 
-// A refresh answered with a success status but no tokens to read (the body is not JSON) did not get the client a token,
-// and the controller did not reject the refresh token either: the refresh is tried again, as after a transport error.
-// It used to end the authentication for good, with "access_token was not provided" and no refresh scheduled (GH-1308).
+// A refresh answered with a success status but no tokens to read (the body is not JSON, or JSON that is not an object)
+// did not get the client a token, and the controller did not reject the refresh token either: the refresh is tried
+// again, as after a transport error. It used to end the authentication for good, with "access_token was not provided"
+// and no refresh scheduled (GH-1308).
 TEST_CASE("oidc-refresh-retries-a-success-status-without-tokens", "[oidc][GH-1308]") {
+    const std::string body = GENERATE(std::string("not json"), std::string("[]"), std::string(R"("ok")"));
+    CAPTURE(body);
     FakeOidcEndpoint server;
     TestClient c(server, 60000);
     REQUIRE(c.start() == 0);
@@ -645,7 +648,7 @@ TEST_CASE("oidc-refresh-retries-a-success-status-without-tokens", "[oidc][GH-130
     REQUIRE(c.result.calls == 1);
     REQUIRE(c.result.status == OIDC_TOKEN_OK);
 
-    server.scriptTokenFailure("200 OK", "not json", {{"Content-Type", "application/json"}});
+    server.scriptTokenFailure("200 OK", body, {{"Content-Type", "application/json"}});
     REQUIRE(oidc_client_refresh(&c.clt) == 0);
     c.pumpUntil([&] { return c.clt.refresh_failures == 1 || c.result.calls > 1; }, std::chrono::seconds(5));
 
