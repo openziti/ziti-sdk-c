@@ -54,7 +54,29 @@ typedef struct ziti_dial_opts_s {
     const char *group;
     void *app_data;
     size_t app_data_sz;
+    /**
+     * underlay addresses of the connection this dial relays (e.g. one intercepted by a tunneler),
+     * AF_INET or AF_INET6; optional, NULL or another family is left out. They are reported in the
+     * circuit's events. local: the address the client connected to; remote: the client's address.
+     * The dial keeps its own copy.
+     */
+    const struct sockaddr *local_addr;
+    const struct sockaddr *remote_addr;
 } ziti_dial_opts;
+
+/**
+ * @brief options for ziti_accept_with_opts()
+ */
+typedef struct ziti_accept_opts_s {
+    /**
+     * underlay addresses of the connection this accepted connection is relayed to (e.g. a tunneler's
+     * connection to the hosted server), AF_INET or AF_INET6; optional, NULL or another family is
+     * left out. They are reported in the circuit's events. local: this side's address; remote: the
+     * server's address.
+     */
+    const struct sockaddr *local_addr;
+    const struct sockaddr *remote_addr;
+} ziti_accept_opts;
 
 typedef struct ziti_client_ctx_s {
     const char *caller_id;
@@ -407,6 +429,22 @@ extern int ziti_send_health_event(ziti_connection server, bool pass);
  */
 ZITI_FUNC
 extern int ziti_accept(ziti_connection clt, ziti_conn_cb cb, ziti_data_cb data_cb);
+
+/**
+ * @brief Completes a client connection like ziti_accept(), with options.
+ *
+ * @param clt a #ziti_connection representing the incoming client connection
+ * @param opts accept options, may be NULL
+ * @param cb a callback invoked when the function completes
+ * @param data_cb a callback invoked each time the client sends data
+ *
+ * @return #ZITI_OK or corresponding @ref ZITI_ERRORS "error codes"
+ *
+ * @see ziti_accept()
+ */
+ZITI_FUNC
+extern int ziti_accept_with_opts(ziti_connection clt, const ziti_accept_opts *opts,
+                                 ziti_conn_cb cb, ziti_data_cb data_cb);
 
 /**
  * @brief Closes the given connection.

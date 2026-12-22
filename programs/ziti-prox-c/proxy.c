@@ -315,8 +315,14 @@ static void on_client(uv_stream_t *server, int status) {
 
     PREPF(ziti, ziti_errorstr);
     TRY(ziti, ziti_conn_init(l->app_ctx->ziti, &clt->ziti_conn, c));
+    // underlay addresses for circuit events: the address the client connected to, and the client's
+    struct sockaddr_storage local = {0};
+    int local_len = sizeof(local);
+    uv_tcp_getsockname(c, (struct sockaddr *) &local, &local_len);
     ziti_dial_opts opts = {
             .stream = true,
+            .local_addr = (const struct sockaddr *) &local,
+            .remote_addr = (const struct sockaddr *) &clt->addr,
     };
     TRY(ziti, ziti_dial_with_options(clt->ziti_conn, cstr_str(&l->service_name), &opts, on_ziti_connect, NULL));
     c->data = clt;
@@ -390,12 +396,31 @@ static void on_ziti_accept(ziti_connection clt, int status) {
     }
 }
 
+// accepts a client once its backend connection is up, reporting the backend connection's
+// underlay addresses for circuit events (a failed lookup leaves that address out)
+static int accept_with_backend_addrs(ziti_connection clt, uv_handle_t *backend) {
+    struct sockaddr_storage local = {0}, remote = {0};
+    int local_len = sizeof(local), remote_len = sizeof(remote);
+    if (backend->type == UV_UDP) {
+        uv_udp_getsockname((uv_udp_t *) backend, (struct sockaddr *) &local, &local_len);
+        uv_udp_getpeername((uv_udp_t *) backend, (struct sockaddr *) &remote, &remote_len);
+    } else {
+        uv_tcp_getsockname((uv_tcp_t *) backend, (struct sockaddr *) &local, &local_len);
+        uv_tcp_getpeername((uv_tcp_t *) backend, (struct sockaddr *) &remote, &remote_len);
+    }
+    ziti_accept_opts opts = {
+            .local_addr = (const struct sockaddr *) &local,
+            .remote_addr = (const struct sockaddr *) &remote,
+    };
+    return ziti_accept_with_opts(clt, &opts, on_ziti_accept, NULL);
+}
+
 static void on_tcp_connect(uv_connect_t *conn_req, int status) {
     ziti_connection clt = conn_req->data;
 
     if (status == 0) {
         ziti_conn_set_data(clt, conn_req->handle);
-        ziti_accept(clt, on_ziti_accept, NULL);
+        accept_with_backend_addrs(clt, (uv_handle_t *) conn_req->handle);
     } else {
         struct binding *b = conn_req->handle->data;
         uv_getnameinfo_t name;
@@ -437,7 +462,7 @@ static void binding_client_cb(ziti_connection srv, ziti_connection clt, int stat
                     ziti_close(clt, NULL);
                 } else {
                     ziti_conn_set_data(clt, udp);
-                    ziti_accept(clt, on_ziti_accept, NULL);
+                    accept_with_backend_addrs(clt, (uv_handle_t *) udp);
                 }
                 break;
             }

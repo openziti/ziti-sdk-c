@@ -153,7 +153,7 @@ static int proxy_on_headers_complete(llhttp_t *parser) {
         url.port = 80;
     }
     char peer_host[32] = {0};
-    struct sockaddr_in6 peer;
+    struct sockaddr_in6 peer = {0};
     int peer_len = sizeof(peer);
     uv_tcp_getpeername(&c->tcp, (struct sockaddr *)&peer, &peer_len);
     int peer_port = (peer.sin6_family == AF_INET6) ? ntohs(peer.sin6_port) : ntohs(((struct sockaddr_in *)&peer)->sin_port);
@@ -163,6 +163,13 @@ static int proxy_on_headers_complete(llhttp_t *parser) {
     cstr host = cstr_with_n(url.hostname, (int)url.hostname_len);
     ziti_dial_opts dial = {0};
     const ziti_service *s = ziti_dial_opts_for_addr(&dial, c->ztx, ziti_protocol_tcp, cstr_str(&host), url.port, peer_host, peer_port);
+
+    // underlay addresses for circuit events: the proxy address the client connected to, and the client's
+    struct sockaddr_storage local = {0};
+    int local_len = sizeof(local);
+    uv_tcp_getsockname(&c->tcp, (struct sockaddr *) &local, &local_len);
+    dial.local_addr = (const struct sockaddr *) &local;
+    dial.remote_addr = (const struct sockaddr *) &peer;
     if (!s) {
         ZITI_LOG(WARN, "no service found for HTTP CONNECT to %s:%d", cstr_str(&host), url.port);
         uv_buf_t resp = uv_buf_init(BAD_GATEWAY_RESPONSE, sizeof(BAD_GATEWAY_RESPONSE) - 1);
