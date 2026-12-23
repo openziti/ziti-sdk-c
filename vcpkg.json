@@ -2,9 +2,9 @@
   "name": "ziti",
   "version-semver": "1.0.0",
   "description": [
-    "using vcpkg baseline: 2026.12.20 (5e41406)"
+    "using vcpkg baseline: 2026.12.23 (542c63f)"
   ],
-  "builtin-baseline": "5e414067b97f3bf65f33057b407bc51e56abf413",
+  "builtin-baseline": "542c63f87ed34b6ef34a623a76b34d37162cc41b",
   "dependencies": [
     "libuv",
     "openssl",
