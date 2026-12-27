@@ -119,6 +119,7 @@ class ZitiTestCase : public LoopTestCase {
         unsigned count{};
         unsigned success{};         // every time authentication completes, a re-authentication included
         std::string totpEnroll;
+        std::string provider;       // the provider that the last external login was offered with
     } authState;
     struct {                        // the last PC_MFA status event: only a test that subscribes to ZitiPostureStatusEvent sees it
         unsigned mfa_events{};
@@ -150,6 +151,9 @@ class ZitiTestCase : public LoopTestCase {
             self->authState.count++;
             if (ev->auth.action == ziti_auth_success) {
                 self->authState.success++;
+            }
+            if (ev->auth.action == ziti_auth_login_external && ev->auth.providers && ev->auth.providers[0]) {
+                self->authState.provider = ev->auth.providers[0]->name;
             }
             if (ev->auth.action == ziti_auth_enroll_totp) {
                 CHECK(ev->auth.detail);

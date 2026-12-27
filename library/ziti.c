@@ -357,6 +357,8 @@ static void ztx_set_partially_authenticated(ziti_context ztx, const ziti_auth_qu
                     .type = ziti_auth_query_types.name(mfa_q->type_id),
             }
     };
+    // the event is sent after the switch
+    ziti_jwt_signer *providers[2] = {0};
     switch (mfa_q->type_id) {
         case ziti_auth_query_type_MFA:
         case ziti_auth_query_type_TOTP:
@@ -382,6 +384,9 @@ static void ztx_set_partially_authenticated(ziti_context ztx, const ziti_auth_qu
                 ztx_init_external_auth(ztx, signer, true);
                 ev.auth.action = ziti_auth_login_external;
                 ev.auth.detail = signer->name;
+                // apps offer the login by its provider
+                providers[0] = signer;
+                ev.auth.providers = providers;
             }
             break;
         }
