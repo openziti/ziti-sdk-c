@@ -20,6 +20,7 @@
 #include "zt_internal.h"
 #include "oidc.h"
 #include "connect.h"
+#include "ext_oidc.h"
 #include "posture.h"
 #include "auth_queries.h"
 
@@ -272,4 +273,32 @@ int ztx_test_open_conns(ziti_context ztx) {
 // how many services the context has, whatever the controller sent for their posture queries
 int ztx_test_service_count(ziti_context ztx) {
     return (int) model_map_size(&ztx->services);
+}
+
+// A context without a controller whose auth policy asked for `primary` (NULL: none) and `secondary` as external signers
+ziti_context ztx_test_ext_signers_new(uv_loop_t *loop, ziti_jwt_signer *primary, ziti_jwt_signer *secondary,
+                                      ziti_event_cb event_cb, void *app_ctx) {
+    ziti_context ztx = calloc(1, sizeof(*ztx));
+    ztx->loop = loop;
+    if (primary) {
+        model_map_set(&ztx->ext_signers, primary->name, primary);
+        ztx_init_external_auth(ztx, primary, false);
+    }
+    model_map_set(&ztx->ext_signers, secondary->name, secondary);
+    ztx_init_external_auth(ztx, secondary, true);
+    ztx->opts.events = ZitiAuthEvent;
+    ztx->opts.event_cb = event_cb;
+    ztx->opts.app_ctx = app_ctx;
+    return ztx;
+}
+
+const void *ztx_test_ext_client(ziti_context ztx, bool secondary) {
+    return secondary ? ztx->ext_auth2 : ztx->ext_auth;
+}
+
+void ztx_test_ext_signers_free(ziti_context ztx) {
+    if (ztx->ext_auth) ext_oidc_client_close(ztx->ext_auth, (ext_oidc_close_cb) free);
+    if (ztx->ext_auth2) ext_oidc_client_close(ztx->ext_auth2, (ext_oidc_close_cb) free);
+    model_map_clear(&ztx->ext_signers, NULL);
+    free(ztx);
 }

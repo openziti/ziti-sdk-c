@@ -1028,6 +1028,11 @@ int ziti_use_ext_jwt_signer(ziti_context ztx, const char *name) {
         return ZITI_INVALID_CONFIG;
     }
 
+    // already set up as the secondary signer: leave the primary one alone, and tell the app to log in as usual
+    if (ztx->ext_auth2 && strcmp(ztx->ext_auth2->signer_cfg.id, signer->id) == 0) {
+        return ztx_init_external_auth(ztx, signer, true);
+    }
+
     if (ztx->ext_auth) {
         ZTX_LOG(INFO, "clearing up previous OIDC provider");
         ext_oidc_client_close(ztx->ext_auth, (ext_oidc_close_cb) free);

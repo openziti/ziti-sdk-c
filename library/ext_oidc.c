@@ -1150,6 +1150,10 @@ static void http_close_cb(tlsuv_http_t *h) {
 }
 
 int ext_oidc_client_refresh(ext_oidc_client_t *clt) {
+    if (clt->token_cb == NULL) {
+        return UV_EINVAL; // not started: nothing to refresh
+    }
+
     if (clt->timer == NULL || uv_is_closing((const uv_handle_t *) clt->timer)) {
         return UV_EINVAL;
     }

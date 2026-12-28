@@ -376,6 +376,21 @@ TEST_CASE("ext-oidc-refresh-keeps-the-refresh-token-that-the-response-omits", "[
     close_ext_client(loop, &clt);
 }
 
+// Re-authentication refreshes the external clients, also one that waits for the app to start its login: it has no
+// callback yet to report to.
+TEST_CASE("ext-oidc-refresh-of-a-client-that-was-not-started", "[oidc]") {
+    uv_loop_t *loop = uv_loop_new();
+    ext_oidc_client_t clt{};
+    ExtResult result;
+    init_ext_client(loop, &clt, "http://127.0.0.1:1/oidc", &result);
+    clt.token_cb = nullptr;
+
+    CHECK(ext_oidc_client_refresh(&clt) == UV_EINVAL);
+    CHECK_FALSE(uv_is_active((uv_handle_t *) clt.timer));
+
+    close_ext_client(loop, &clt);
+}
+
 // The external OIDC client is a public client (RFC 6749 section 2.1): it has no client secret and identifies itself
 // with client_id in the form. A provider may reject a public client that sends client credentials in a header.
 TEST_CASE("ext-oidc-refresh-request-identifies-the-client-in-the-form-only", "[oidc]") {
