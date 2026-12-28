@@ -24,6 +24,7 @@ add_executable(all_tests
         oidc_auth_retry_tests.cpp
         ext_oidc_page_tests.cpp
         ext_oidc_cancel_tests.cpp
+        ext_oidc_authorize_params_tests.cpp
         ctrl_endpoint_tests.cpp
         ctrl_auth_tests.cpp
         ctrl_response_tests.cpp
