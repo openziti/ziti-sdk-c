@@ -589,6 +589,8 @@ protected:
         REQUIRE(run(UNTIL(authState.count > 0)));
         REQUIRE(authState.action == ziti_auth_login_external);
         CHECK_FALSE(loaded);
+        // and names it, for the app to offer that login
+        CHECK(run(UNTIL(!authState.provider.empty())));
 
         // the token comes from that login: here, straight from the IdP
         REQUIRE_ZITI_OK(ziti_ext_auth_token(ztx, token.c_str()));

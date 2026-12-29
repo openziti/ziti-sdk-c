@@ -302,3 +302,39 @@ TEST_CASE("new_oidc_auth fails on a CA bundle the TLS backend cannot load", "[zt
     }
     free_api_path(&oidc);
 }
+
+// ztx_test_helper.c
+extern "C" {
+ziti_context ztx_test_ext_signers_new(uv_loop_t *loop, ziti_jwt_signer *primary, ziti_jwt_signer *secondary,
+                                      ziti_event_cb event_cb, void *app_ctx);
+const void *ztx_test_ext_client(ziti_context ztx, bool secondary);
+void ztx_test_ext_signers_free(ziti_context ztx);
+}
+
+// An app answers the request for the secondary login with ziti_use_ext_jwt_signer(): that login is set up already, and
+// the primary one is not part of it. The app may wait for the event of the call, as Ziti_login_external() does.
+TEST_CASE("ziti_use_ext_jwt_signer keeps the primary signer when the secondary is selected", "[ztx]") {
+    const bool with_primary = GENERATE(false, true);
+    CAPTURE(with_primary);
+    ziti_jwt_signer primary{}, secondary{};
+    primary.id = primary.name = primary.client_id = (char *) "primary";
+    secondary.id = secondary.name = secondary.client_id = (char *) "secondary";
+    primary.provider_url = secondary.provider_url = (char *) "http://127.0.0.1:1";
+
+    int logins = 0;
+    auto ztx = ztx_test_ext_signers_new(test_loop(), with_primary ? &primary : nullptr, &secondary,
+                                        [](ziti_context z, const ziti_event_t *ev) {
+                                            *(int *) ziti_app_ctx(z) += ev->auth.action == ziti_auth_login_external;
+                                        }, &logins);
+    auto primary_client = ztx_test_ext_client(ztx, false);
+    auto secondary_client = ztx_test_ext_client(ztx, true);
+
+    CHECK(ziti_use_ext_jwt_signer(ztx, "secondary") == ZITI_OK);
+
+    CHECK(ztx_test_ext_client(ztx, false) == primary_client);
+    CHECK(ztx_test_ext_client(ztx, true) == secondary_client);
+    CHECK(logins == 1);
+
+    ztx_test_ext_signers_free(ztx);
+    for (int i = 0; i < 10 && uv_run(test_loop(), UV_RUN_ONCE) != 0; i++) {}
+}
