@@ -1253,7 +1253,7 @@ static bool oidc_pair_cert(oidc_client_t *clt, tlsuv_certificate_t cert, enum oi
                          clt->session_pair_src == OIDC_PAIR_HTTP && clt->session_pair.key != NULL;
     tlsuv_private_key_t key = renewal ? clt->session_pair.key : clt->pending_key;
     if (key == NULL) {
-        OIDC_LOG(WARN, "the controller returned a session certificate, but no CSR was submitted: ignoring it");
+        OIDC_LOG(WARN, "the controller returned a session certificate, but this client holds no key for it: ignoring it");
         cert->free(cert);
         return false;
     }
@@ -1333,6 +1333,16 @@ static void oidc_deliver(oidc_client_t *clt) {
     uv_timer_start(clt->timer, refresh_time_cb, delay, 0);
 }
 
+// a renewal or a rotation that failed is tried again later, not at once: two thirds of what is left of the cert in use
+static void oidc_rotate_later(oidc_client_t *clt) {
+    if (clt->session_pair.cert == NULL) {
+        return;
+    }
+    ziti_credential_t view;
+    zt_credential_from_x509(clt->session_pair.key, clt->session_pair.cert, &view);
+    clt->session_cert_rotate_at = zt_session_cert_due_at(view.expiration);
+}
+
 // the answer to the client's own request for a session cert. whatever it is, the token that waited for it is delivered
 // now: with the pair when there is one, else with what the client held before (the identity cert, or nothing), and
 // the next delivery asks again
@@ -1358,12 +1368,7 @@ static void oidc_cert_cb(tlsuv_http_resp_t *http_resp, const char *err, json_obj
     }
     if (!paired) {
         OIDC_LOG(WARN, "the token is delivered without a new session certificate, the next delivery asks again");
-        if (clt->session_pair.cert != NULL) {
-            // a renewal that failed is tried again later, not at once: two thirds of what is left of the cert
-            ziti_credential_t view;
-            zt_credential_from_x509(clt->session_pair.key, clt->session_pair.cert, &view);
-            clt->session_cert_rotate_at = zt_session_cert_due_at(view.expiration);
-        }
+        oidc_rotate_later(clt);
     }
     oidc_deliver(clt);
 }
@@ -1479,9 +1484,11 @@ static void oidc_client_set_tokens(oidc_client_t *clt, json_object *tok_json) {
 
     const bool rotation_asked = clt->csr_rotate;
     bool paired = false;
+    bool cert_returned = false;
     json_object *session_cert_json = json_object_object_get(tok_json, "session_cert");
     const char *session_cert_pem = session_cert_json ? json_object_get_string(session_cert_json) : NULL;
     if (session_cert_pem != NULL && session_cert_pem[0] != '\0') {
+        cert_returned = true;
         tlsuv_certificate_t cert = NULL;
         if (clt->tls->load_cert(&cert, session_cert_pem, strlen(session_cert_pem)) != 0) {
             OIDC_LOG(ERROR, "failed to parse the session_cert returned by the controller");
@@ -1490,9 +1497,15 @@ static void oidc_client_set_tokens(oidc_client_t *clt, json_object *tok_json) {
         }
     }
     if (!paired && rotation_asked) {
-        // the controller ignored the CSR (a session that is not cert-bound): the cert in use stays, and is not rotated
-        OIDC_LOG(WARN, "the controller issued no session certificate for the rotation");
-        clt->session_cert_rotate_at = 0;
+        if (cert_returned) {
+            // the cert in use stays, and the rotation is tried again later with the same key
+            OIDC_LOG(WARN, "the session certificate returned for the rotation cannot be used: it is tried again later");
+            oidc_rotate_later(clt);
+        } else {
+            // the controller ignored the CSR (a session that is not cert-bound): the cert in use stays, and is not rotated
+            OIDC_LOG(WARN, "the controller issued no session certificate for the rotation");
+            clt->session_cert_rotate_at = 0;
+        }
     }
 
     json_object *refresh_tok = json_object_object_get(tok_json, "refresh_token");

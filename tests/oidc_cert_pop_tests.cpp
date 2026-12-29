@@ -506,6 +506,46 @@ TEST_CASE("oidc-pop-rotation-without-cert-in-response", "[oidc][oidc-pop]") {
     CHECK(c.clt.session_pair.cert == c.ev.certs[0].cert);
 }
 
+// the controller answers a rotation with a cert that cannot be used: the cert in use stays, and the rotation is tried
+// again later with the same key, not given up as it is when the controller issues no cert
+TEST_CASE("oidc-pop-an-unusable-cert-in-a-rotation-is-tried-again-later", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.issueCerts(3600);
+    PopClient c(server);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+    REQUIRE(c.ev.certs.size() == 1);
+
+    server.scriptToken("200 OK", std::string(R"({"access_token":")") + FAKE_JWT + R"(","refresh_token":")" +
+                                 FAKE_JWT + R"(","session_cert":"not a certificate"})");
+    c.clt.session_cert_rotate_at = 1; // due long ago
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    authAndRefresh(c, 2);
+
+    // the cert in use stays, chained with the new token
+    REQUIRE(c.ev.certs.size() == 2);
+    CHECK(c.ev.certs[1].cert == c.ev.certs[0].cert);
+    CHECK(c.clt.session_pair.cert == c.ev.certs[0].cert);
+    // and the rotation is due again later, with the key of its CSR waiting
+    uv_timeval64_t now;
+    uv_gettimeofday(&now);
+    CHECK(c.clt.session_cert_rotate_at > now.tv_sec);
+    CHECK(c.clt.pending_key != nullptr);
+
+    // when it is due, the next refresh carries the CSR of the same key, and the new pair arrives
+    c.clt.session_cert_rotate_at = 1;
+    REQUIRE(oidc_client_refresh(&c.clt) == 0);
+    authAndRefresh(c, 3);
+    auto tok = server.bodies(TOKEN_PATH); // [0] code exchange, [1] and [2] the refreshes that rotate
+    REQUIRE(tok.size() == 3);
+    CHECK_FALSE(fakeEdgeFormValue(tok[1], "csr_pem").empty());
+    CHECK(fakeEdgeFormValue(tok[1], "csr_pem") == fakeEdgeFormValue(tok[2], "csr_pem"));
+    REQUIRE(c.ev.certs.size() == 3);
+    CHECK(c.ev.certs[2].cert != c.ev.certs[0].cert);
+    CHECK(c.clt.session_pair.cert == c.ev.certs[2].cert);
+}
+
 TEST_CASE("oidc-pop-failed-rotation-stays-pending", "[oidc][oidc-pop]") {
     FakeEdgeEndpoint server;
     server.issueCerts(3600);
