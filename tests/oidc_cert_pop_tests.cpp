@@ -216,9 +216,11 @@ TEST_CASE("oidc-pop-cert-login-carries-csr", "[oidc][oidc-pop]") {
     json_object_put(body);
 }
 
+// the controller signs the CSR of a login when the code is exchanged, and rejects the exchange when it cannot. an
+// identity without a cert has nothing to fall back on: the failure is reported once, without a retry
 TEST_CASE("oidc-pop-invalid-csr-is-reported-once-without-retry", "[oidc][oidc-pop]") {
     FakeEdgeEndpoint server;
-    server.scriptLogin("400 Bad Request",
+    server.scriptToken("400 Bad Request",
                        R"({"error":"invalid_request","error_description":"invalid CSR: asn1: syntax error"})");
     PopClient c(server, 60000);
     c.clt.session_cert_enabled = true;
@@ -271,6 +273,88 @@ TEST_CASE("oidc-pop-login-generates-a-key-and-a-csr", "[oidc][oidc-pop]") {
     REQUIRE(logins.size() == 1);
     CHECK(csrOfLogin(logins[0]).find("BEGIN CERTIFICATE REQUEST") != std::string::npos);
     CHECK(c.clt.pending_key != nullptr); // no cert came back: the key waits for the next login
+}
+
+// an identity with a cert logs in without a session cert when the controller rejects the CSR of its login: the login
+// restarts once, without a CSR, and the session cert is not asked for over HTTP, which the same signer would refuse
+TEST_CASE("oidc-pop-a-rejected-csr-falls-back-to-a-login-without-one", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.scriptToken("400 Bad Request",
+                       R"({"error":"invalid_request","error_description":"invalid CSR: could not sign cert"})");
+    server.issueHttpCerts(3600); // would be answered, if it were asked
+    PopClient c(server, 60000, Creds::Cert);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+    c.pumpFor(std::chrono::milliseconds(300));
+
+    CHECK(c.ev.failures == 0);
+    CHECK(c.ev.token == FAKE_JWT);
+    auto logins = server.bodies(LOGIN_CERT_PATH);
+    REQUIRE(logins.size() == 2);
+    CHECK(csrOfLogin(logins[0]).find("BEGIN CERTIFICATE REQUEST") != std::string::npos);
+    CHECK(csrOfLogin(logins[1]).empty());
+    CHECK(server.certBodies().empty());
+
+    // the token comes with the identity cert, and the client keeps no key for a cert that will not come
+    REQUIRE(c.ev.certs.size() == 1);
+    CHECK(c.ev.certs[0].cert == c.x509.cert);
+    CHECK(c.clt.pending_key == nullptr);
+    CHECK(c.clt.csr_pem == nullptr);
+    CHECK(c.clt.session_pair.cert == nullptr);
+    CHECK(c.clt.cert_req == nullptr);
+}
+
+// a login of its own asks for a session cert again: the controller may have been fixed
+TEST_CASE("oidc-pop-a-login-of-its-own-asks-again-after-a-rejected-csr", "[oidc][oidc-pop]") {
+    FakeEdgeEndpoint server;
+    server.scriptToken("400 Bad Request", R"({"error":"invalid_request","error_description":"invalid CSR"})");
+    PopClient c(server, 60000, Creds::Cert);
+    c.clt.session_cert_enabled = true;
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 1);
+    REQUIRE(c.ev.certs.size() == 1);
+    CHECK(c.ev.certs[0].cert == c.x509.cert);
+
+    server.issueCerts(3600);
+    REQUIRE(c.start() == 0);
+    authAndRefresh(c, 2);
+
+    auto logins = server.bodies(LOGIN_CERT_PATH);
+    REQUIRE(logins.size() == 3); // the rejected one, the one without a CSR, and this one
+    CHECK(csrOfLogin(logins[1]).empty());
+    CHECK(csrOfLogin(logins[2]).find("BEGIN CERTIFICATE REQUEST") != std::string::npos);
+    REQUIRE(c.ev.certs.size() == 2);
+    CHECK(c.ev.certs[1].cert == c.clt.session_pair.cert);
+    CHECK(c.clt.session_pair_src == OIDC_PAIR_LOGIN);
+}
+
+// only the rejection of a CSR is worked around: any other 400 is a failure, as it was
+TEST_CASE("oidc-pop-a-400-that-is-not-about-the-csr-is-not-worked-around", "[oidc][oidc-pop]") {
+    SECTION("another error") {
+        FakeEdgeEndpoint server;
+        server.scriptToken("400 Bad Request", R"({"error":"invalid_grant","error_description":"code expired"})");
+        PopClient c(server, 60000, Creds::Cert);
+        c.clt.session_cert_enabled = true;
+        REQUIRE(c.start() == 0);
+        c.pumpUntil([&] { return c.ev.failures > 0; }, std::chrono::seconds(5));
+        REQUIRE(c.ev.failures == 1);
+        c.pumpFor(std::chrono::milliseconds(300));
+        CHECK(c.ev.failures == 1);
+        CHECK(server.bodies(LOGIN_CERT_PATH).size() == 1);
+    }
+    SECTION("no CSR was sent") {
+        FakeEdgeEndpoint server;
+        server.scriptToken("400 Bad Request", R"({"error":"invalid_request","error_description":"nope"})");
+        PopClient c(server, 60000, Creds::Cert); // a cert identity that does not ask for a session cert
+        REQUIRE_FALSE(c.clt.session_cert_enabled);
+        REQUIRE(c.start() == 0);
+        c.pumpUntil([&] { return c.ev.failures > 0; }, std::chrono::seconds(5));
+        REQUIRE(c.ev.failures == 1);
+        c.pumpFor(std::chrono::milliseconds(300));
+        CHECK(c.ev.failures == 1);
+        CHECK(server.bodies(LOGIN_CERT_PATH).size() == 1);
+    }
 }
 
 TEST_CASE("oidc-pop-session-cert-arrives-as-a-pair-with-the-token", "[oidc][oidc-pop]") {

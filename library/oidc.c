@@ -611,6 +611,51 @@ static void failed_auth_req(auth_req *req, tlsuv_http_resp_t *resp, json_object 
     }
 }
 
+// the controller signs the CSR of a login when the code is exchanged, and rejects the exchange (400 invalid_request)
+// when it cannot: whatever the reason, its signer is the one that signs every enrollment, and the request for a session
+// cert over HTTP would meet the same refusal. a client that has an identity cert to log in with does not give up on
+// that login: it logs in again, once, without a CSR, as the clients that never sent one do, and asks for no session
+// cert until a login of its own starts. one that has no identity cert fails as before, since a session cert is all it
+// could connect with. true when the login was started again, and `req` is gone
+static bool oidc_retry_without_csr(auth_req *req, tlsuv_http_resp_t *resp, json_object *body) {
+    oidc_client_t *clt = req->clt;
+    if (!req->cert_login || clt->csr_pem == NULL || clt->close_cb != NULL || clt->token_cb == NULL ||
+        resp->code != HTTP_STATUS_BAD_REQUEST) {
+        return false;
+    }
+    json_object *error = json_object_object_get(body, "error");
+    if (!json_object_is_type(error, json_type_string) ||
+        strcmp(json_object_get_string(error), "invalid_request") != 0) {
+        return false;
+    }
+
+    json_object *description = json_object_object_get(body, "error_description");
+    OIDC_LOG(WARN, "the controller rejected the CSR of the login (%s): logging in again without a session certificate",
+             json_object_is_type(description, json_type_string) ? json_object_get_string(description) : "no reason given");
+
+    // nothing will come for this key
+    oidc_client_set_csr(clt, NULL, false);
+    if (clt->pending_key != NULL) {
+        clt->pending_key->free(clt->pending_key);
+        clt->pending_key = NULL;
+    }
+    clt->csr_rejected = true;
+
+    if (clt->request == req) {
+        clt->request = NULL;
+    }
+    free_auth_req(req);
+
+    clt->csr_retry_login = true;
+    int rc = oidc_client_start(clt, clt->token_cb);
+    clt->csr_retry_login = false;
+    if (rc != 0) {
+        OIDC_LOG(WARN, "the login cannot be started again: %d", rc);
+        oidc_report_failed(clt, "the login cannot be started again without a CSR");
+    }
+    return true;
+}
+
 static void token_cb(tlsuv_http_resp_t *http_resp, const char *err, json_object *resp, void *ctx) {
     auth_req *req = ctx;
     oidc_client_t *clt = req->clt;
@@ -624,6 +669,9 @@ static void token_cb(tlsuv_http_resp_t *http_resp, const char *err, json_object 
         // re-enters the auth flow and retargets clt->http
         handle_unexpected_resp(clt, http_resp, resp);
         http_resp->req->data = NULL;
+        if (oidc_retry_without_csr(req, http_resp, resp)) {
+            return;
+        }
         failed_auth_req(req, http_resp, resp, http_resp->status);
     }
 }
@@ -824,6 +872,11 @@ int oidc_client_start(oidc_client_t *clt, oidc_token_cb cb) {
     }
 
     OIDC_LOG(DEBUG, "starting auth flow");
+    if (!clt->csr_retry_login) {
+        // a login of its own asks for a session cert again: the controller may have been fixed. the login that
+        // oidc_retry_without_csr() starts keeps the rejection
+        clt->csr_rejected = false;
+    }
     if (clt->cert_req != NULL) {
         // a token that was waiting for its session cert is abandoned: this login delivers its own
         tlsuv_http_req_cancel(&clt->http, clt->cert_req);
@@ -1117,9 +1170,10 @@ static void oidc_retire_pair(oidc_client_t *clt) {
     clt->session_pair_src = OIDC_PAIR_NONE;
 }
 
-// the client wants a session cert when it was asked to, and when it has no cert of its own to present
+// the client wants a session cert when it was asked to, and when it has no cert of its own to present. not while the
+// controller refuses the CSRs of its logins, see oidc_retry_without_csr()
 static bool oidc_wants_session_cert(const oidc_client_t *clt) {
-    return clt->session_cert_enabled || clt->x509 == NULL || clt->x509->cert == NULL;
+    return !clt->csr_rejected && (clt->session_cert_enabled || clt->x509 == NULL || clt->x509->cert == NULL);
 }
 
 // reports a failed login or refresh. the receiver resets its contexts to the identity cert in this callback, so what

@@ -80,6 +80,10 @@ struct oidc_client_s {
     // cert: it presents it on its own TLS context, chains it (borrowed) with every token it delivers, and frees it by
     // the lifetime rule: only after a callback that replaces it, or reports a failure, has returned
     bool session_cert_enabled;
+    // the controller rejected the CSR of a login that presented the identity cert, and the client logged in again
+    // without one. it asks for no session cert, in a login or over HTTP, until a login of its own starts
+    bool csr_rejected;
+    bool csr_retry_login;            // set while that second login starts: it is not a login of its own
     tlsuv_private_key_t pending_key; // the key of csr_pem, until the cert issued for it arrives
     zt_x509 session_pair;            // the pair in use: refreshes present it, every delivery chains it
     zt_x509 retired_pair;            // a pair that was replaced or abandoned, freed once the next callback has returned
