@@ -260,6 +260,12 @@ std::string csrOfLogin(const std::string &body) {
     return out;
 }
 
+// win32crypto writes the older header, "NEW CERTIFICATE REQUEST", which the controller takes as well
+bool isCsrPem(const std::string &pem) {
+    return pem.find("-----BEGIN CERTIFICATE REQUEST-----") != std::string::npos ||
+           pem.find("-----BEGIN NEW CERTIFICATE REQUEST-----") != std::string::npos;
+}
+
 } // namespace
 
 TEST_CASE("oidc-pop-login-generates-a-key-and-a-csr", "[oidc][oidc-pop]") {
@@ -271,7 +277,7 @@ TEST_CASE("oidc-pop-login-generates-a-key-and-a-csr", "[oidc][oidc-pop]") {
 
     auto logins = server.bodies(LOGIN_JWT_PATH);
     REQUIRE(logins.size() == 1);
-    CHECK(csrOfLogin(logins[0]).find("BEGIN CERTIFICATE REQUEST") != std::string::npos);
+    CHECK(isCsrPem(csrOfLogin(logins[0])));
     CHECK(c.clt.pending_key != nullptr); // no cert came back: the key waits for the next login
 }
 
@@ -292,7 +298,7 @@ TEST_CASE("oidc-pop-a-rejected-csr-falls-back-to-a-login-without-one", "[oidc][o
     CHECK(c.ev.token == FAKE_JWT);
     auto logins = server.bodies(LOGIN_CERT_PATH);
     REQUIRE(logins.size() == 2);
-    CHECK(csrOfLogin(logins[0]).find("BEGIN CERTIFICATE REQUEST") != std::string::npos);
+    CHECK(isCsrPem(csrOfLogin(logins[0])));
     CHECK(csrOfLogin(logins[1]).empty());
     CHECK(server.certBodies().empty());
 
@@ -323,7 +329,7 @@ TEST_CASE("oidc-pop-a-login-of-its-own-asks-again-after-a-rejected-csr", "[oidc]
     auto logins = server.bodies(LOGIN_CERT_PATH);
     REQUIRE(logins.size() == 3); // the rejected one, the one without a CSR, and this one
     CHECK(csrOfLogin(logins[1]).empty());
-    CHECK(csrOfLogin(logins[2]).find("BEGIN CERTIFICATE REQUEST") != std::string::npos);
+    CHECK(isCsrPem(csrOfLogin(logins[2])));
     REQUIRE(c.ev.certs.size() == 2);
     CHECK(c.ev.certs[1].cert == c.clt.session_pair.cert);
     CHECK(c.clt.session_pair_src == OIDC_PAIR_LOGIN);
@@ -767,7 +773,7 @@ TEST_CASE("oidc-pop-the-auth-method-asks-for-a-session-cert", "[oidc][oidc-pop]"
 
     auto logins = server.bodies(LOGIN_JWT_PATH);
     REQUIRE(logins.size() == 1);
-    CHECK(csrOfLogin(logins[0]).find("BEGIN CERTIFICATE REQUEST") != std::string::npos);
+    CHECK(isCsrPem(csrOfLogin(logins[0])));
 
     std::string dump;
     m->dump(m, collectDump, &dump);
@@ -1040,7 +1046,7 @@ TEST_CASE("oidc-pop-an-identity-without-a-cert-sends-a-csr-unrequested", "[oidc]
 
     auto logins = server.bodies(LOGIN_JWT_PATH);
     REQUIRE(logins.size() == 1);
-    CHECK(csrOfLogin(logins[0]).find("BEGIN CERTIFICATE REQUEST") != std::string::npos);
+    CHECK(isCsrPem(csrOfLogin(logins[0])));
 }
 
 TEST_CASE("oidc-pop-a-cert-identity-that-did-not-ask-sends-no-csr", "[oidc][oidc-pop]") {

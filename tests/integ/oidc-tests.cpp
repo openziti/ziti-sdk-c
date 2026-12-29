@@ -16,9 +16,11 @@
 
 #include <catch2/catch_all.hpp>
 #include <cstring>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <string>
 #include <vector>
 #include <tlsuv/tlsuv.h>
@@ -138,22 +140,48 @@ TEST_CASE_METHOD(AuthTests, "oidc", "[auth]") {
 namespace {
 // the SHA-1 of the DER of the first certificate in a PEM, in lowercase hex: how the controller names a certificate in
 // the z_cfs and z_acf claims of an access token
+// the fingerprint of the leaf of a PEM with a cert and its chain: the one that issued none of the others. The first
+// cert of the PEM is not it on every TLS engine: win32crypto keeps them in a store, and lists them in an order of its own
+// (the CA of the identity first)
 std::string certFingerprint(const char *pem, size_t len) {
+    std::vector<X509 *> certs;
     BIO *bio = BIO_new_mem_buf(pem, (int) len);
-    X509 *x509 = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
-    BIO_free(bio);
-    if (x509 == nullptr) {
-        return {};
+    while (bio != nullptr) {
+        X509 *x509 = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+        if (x509 == nullptr) break;
+        certs.push_back(x509);
     }
-    unsigned char md[EVP_MAX_MD_SIZE];
-    unsigned int md_len = 0;
-    X509_digest(x509, EVP_sha1(), md, &md_len);
-    X509_free(x509);
+    BIO_free(bio);
+    ERR_clear_error(); // the read that found no more certs left its error
+
+    X509 *leaf = certs.empty() ? nullptr : certs[0];
+    for (X509 *c: certs) {
+        bool issuer = false;
+        for (X509 *other: certs) {
+            if (other != c && X509_check_issued(c, other) == X509_V_OK) {
+                issuer = true;
+                break;
+            }
+        }
+        if (!issuer) {
+            leaf = c;
+            break;
+        }
+    }
+
     std::string out;
-    for (unsigned int i = 0; i < md_len; i++) {
-        char hex[3];
-        snprintf(hex, sizeof(hex), "%02x", md[i]);
-        out += hex;
+    if (leaf != nullptr) {
+        unsigned char md[EVP_MAX_MD_SIZE];
+        unsigned int md_len = 0;
+        X509_digest(leaf, EVP_sha1(), md, &md_len);
+        for (unsigned int i = 0; i < md_len; i++) {
+            char hex[3];
+            snprintf(hex, sizeof(hex), "%02x", md[i]);
+            out += hex;
+        }
+    }
+    for (X509 *c: certs) {
+        X509_free(c);
     }
     return out;
 }
@@ -161,7 +189,7 @@ std::string certFingerprint(const char *pem, size_t len) {
 std::string certFingerprint(tlsuv_certificate_t cert) {
     char *pem = nullptr;
     size_t len = 0;
-    if (cert->to_pem(cert, 0, &pem, &len) != 0) {
+    if (cert->to_pem(cert, 1, &pem, &len) != 0) {
         return {};
     }
     std::string out = certFingerprint(pem, len);
