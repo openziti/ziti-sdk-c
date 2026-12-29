@@ -16,6 +16,12 @@
 
 #include <catch2/catch_all.hpp>
 #include <cstring>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+#include <string>
 #include <vector>
 #include <tlsuv/tlsuv.h>
 #include <ziti/ziti.h>
@@ -129,6 +135,226 @@ TEST_CASE_METHOD(AuthTests, "oidc", "[auth]") {
 
     REQUIRE(!token.empty());
     REQUIRE(token != old);
+}
+
+namespace {
+// the SHA-1 of the DER of the first certificate in a PEM, in lowercase hex: how the controller names a certificate in
+// the z_cfs and z_acf claims of an access token
+// the fingerprint of the leaf of a PEM with a cert and its chain: the one that issued none of the others. The first
+// cert of the PEM is not it on every TLS engine: win32crypto keeps them in a store, and lists them in an order of its own
+// (the CA of the identity first)
+std::string certFingerprint(const char *pem, size_t len) {
+    std::vector<X509 *> certs;
+    BIO *bio = BIO_new_mem_buf(pem, (int) len);
+    while (bio != nullptr) {
+        X509 *x509 = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+        if (x509 == nullptr) break;
+        certs.push_back(x509);
+    }
+    BIO_free(bio);
+    ERR_clear_error(); // the read that found no more certs left its error
+
+    X509 *leaf = certs.empty() ? nullptr : certs[0];
+    for (X509 *c: certs) {
+        bool issuer = false;
+        for (X509 *other: certs) {
+            if (other != c && X509_check_issued(c, other) == X509_V_OK) {
+                issuer = true;
+                break;
+            }
+        }
+        if (!issuer) {
+            leaf = c;
+            break;
+        }
+    }
+
+    std::string out;
+    if (leaf != nullptr) {
+        unsigned char md[EVP_MAX_MD_SIZE];
+        unsigned int md_len = 0;
+        X509_digest(leaf, EVP_sha1(), md, &md_len);
+        for (unsigned int i = 0; i < md_len; i++) {
+            char hex[3];
+            snprintf(hex, sizeof(hex), "%02x", md[i]);
+            out += hex;
+        }
+    }
+    for (X509 *c: certs) {
+        X509_free(c);
+    }
+    return out;
+}
+
+std::string certFingerprint(tlsuv_certificate_t cert) {
+    char *pem = nullptr;
+    size_t len = 0;
+    if (cert->to_pem(cert, 1, &pem, &len) != 0) {
+        return {};
+    }
+    std::string out = certFingerprint(pem, len);
+    free(pem);
+    return out;
+}
+
+// what the OIDC client delivered with one OIDC_TOKEN_OK: what the access token says about certificates, and the X509
+// credential that came with it. The chain is borrowed for the duration of the callback, so only copies are kept
+struct Delivery {
+    std::string token;
+    std::string acf;              // the z_acf claim: the cert the login was authenticated with
+    std::vector<std::string> cfs; // the z_cfs claim: the certs the token is bound to
+    int x509s = 0;                // X509 credentials in the chain
+    const void *certPtr = nullptr; // the borrowed cert, only to tell one from another, never used
+    std::string certFp;           // its fingerprint
+};
+
+struct Deliveries {
+    std::vector<Delivery> list;
+    int notOk = 0; // callbacks with any other status
+};
+
+void recordDelivery(oidc_client_t *clt, enum oidc_status status, const void *data) {
+    auto *out = static_cast<Deliveries *>(clt->data);
+    if (status != OIDC_TOKEN_OK) {
+        out->notOk++;
+        return;
+    }
+    Delivery dv;
+    for (auto cred = static_cast<const ziti_credential_t *>(data); cred != nullptr; cred = cred->next) {
+        if (cred->type == ZITI_CRED_TYPE_JWT) {
+            dv.token = zt_credentials_token(cred);
+            json_object *v = nullptr;
+            if (json_object_object_get_ex(cred->jwt.claims, "z_acf", &v)) {
+                dv.acf = json_object_get_string(v);
+            }
+            if (json_object_object_get_ex(cred->jwt.claims, "z_cfs", &v)) {
+                for (size_t i = 0; i < json_object_array_length(v); i++) {
+                    dv.cfs.emplace_back(json_object_get_string(json_object_array_get_idx(v, i)));
+                }
+            }
+        } else if (cred->type == ZITI_CRED_TYPE_X509) {
+            dv.x509s++;
+            dv.certPtr = cred->x509.cert;
+            dv.certFp = certFingerprint(cred->x509.cert);
+        }
+    }
+    out->list.push_back(std::move(dv));
+}
+}
+
+// the OIDC client asks the controller for a session certificate on login, as the SDK does for a context that wants one
+// (ziti 2.0.0 and later: test_integ.py gates on it). The cert comes back bound to the token, a refresh presents it, a
+// due rotation replaces it, and the controller accepts the refresh that presents the new one
+TEST_CASE_METHOD(AuthTests, "oidc-session-cert", "[session-cert]") {
+    auto l = loop();
+    ziti_config cfg{};
+    DEFER {
+            free_ziti_config(&cfg);
+    };
+    auto *cfg_str = checkENV("test_client");
+    REQUIRE(ziti_load_config(&cfg, cfg_str) == ZITI_OK);
+    auto tls = default_tls_context();
+    REQUIRE(tls->set_ca_bundle(tls, cfg.id.ca, strlen(cfg.id.ca)) == 0);
+    tlsuv_certificate_t cert{};
+    tlsuv_private_key_t key{};
+    DEFER {
+            if (key) key->free(key);
+            if (cert) cert->free(cert);
+            if (tls) tls->free_ctx(tls);
+    };
+    REQUIRE_ZITI_OK(tls->load_cert(&cert, cfg.id.cert, strlen(cfg.id.cert)));
+    REQUIRE_ZITI_OK(tls->load_key(&key, cfg.id.key, strlen(cfg.id.key)));
+    tls->set_own_cert(tls, key, cert);
+    const std::string idFp = certFingerprint(cert);
+    REQUIRE_FALSE(idFp.empty());
+
+    // the origin of the controller: the client adds /oidc
+    auto ctrl_url_str = (const char *)model_list_head(&cfg.controllers);
+    tlsuv_url_s ctrl_url{};
+    REQUIRE(tlsuv_parse_url(&ctrl_url, ctrl_url_str) == 0);
+    std::string provider = std::string(ctrl_url.scheme, ctrl_url.scheme_len) + "://" +
+                           std::string(ctrl_url.hostname, ctrl_url.hostname_len);
+    if (ctrl_url.port != 0) {
+        provider += ":" + std::to_string(ctrl_url.port);
+    }
+
+    oidc_client_t oidcClient{};
+    REQUIRE(oidc_client_init(l, &oidcClient, provider.c_str(), tls) == 0);
+    DEFER {
+            oidc_client_close(&oidcClient, [](oidc_client_t *clt) { });
+            uv_run(l, UV_RUN_DEFAULT);
+    };
+    zt_x509 x509{key, cert};
+    oidcClient.tls = tls;
+    oidcClient.x509 = &x509;
+    int cfg_status = -1;
+    oidcClient.data = &cfg_status;
+    REQUIRE(oidc_client_configure(&oidcClient, [](oidc_client_t *clt, int status, const char *err) {
+        *static_cast<int *>(clt->data) = status;
+    }) == 0);
+    uv_run(l, UV_RUN_DEFAULT);
+    if (cfg_status == 404) {
+        SKIP("OIDC endpoint not found");
+    }
+    REQUIRE(oidcClient.config != nullptr);
+
+    Deliveries got;
+    oidcClient.data = &got;
+    oidcClient.session_cert_enabled = true; // what new_oidc_auth sets for the SDK
+    REQUIRE(oidc_client_start(&oidcClient, recordDelivery) == 0);
+    uv_run(l, UV_RUN_DEFAULT);
+
+    // the login carried a CSR: the token comes with a session cert that is not the identity's, and the controller bound
+    // the token to both
+    REQUIRE(got.list.size() == 1);
+    const Delivery first = got.list[0];
+    REQUIRE_FALSE(first.token.empty());
+    REQUIRE(first.x509s == 1);
+    REQUIRE_FALSE(first.certFp.empty());
+    CHECK(first.certPtr != cert);
+    CHECK(first.certFp != idFp);
+    CHECK(first.acf == idFp);
+    CHECK_THAT(first.cfs, Catch::Matchers::UnorderedEquals(std::vector<std::string>{idFp, first.certFp}));
+    CHECK(oidcClient.session_pair.cert == first.certPtr);
+    CHECK(oidcClient.session_cert_rotate_at > 0);
+
+    // a refresh presents the session cert: the controller checks it against the token's z_cfs, and the client keeps it
+    REQUIRE(oidc_client_refresh(&oidcClient) == 0);
+    uv_run(l, UV_RUN_DEFAULT);
+    REQUIRE(got.list.size() == 2);
+    const Delivery second = got.list[1];
+    CHECK(second.token != first.token);
+    CHECK(second.x509s == 1);
+    CHECK(second.certPtr == first.certPtr);
+    CHECK(second.certFp == first.certFp);
+    CHECK_THAT(second.cfs, Catch::Matchers::UnorderedEquals(std::vector<std::string>{idFp, first.certFp}));
+
+    // a cert that is due is rotated by the next refresh: a new key, a new cert, and the token is bound to the new one only
+    oidcClient.session_cert_rotate_at = 1;
+    REQUIRE(oidc_client_refresh(&oidcClient) == 0);
+    uv_run(l, UV_RUN_DEFAULT);
+    REQUIRE(got.list.size() == 3);
+    const Delivery third = got.list[2];
+    CHECK(third.x509s == 1);
+    REQUIRE_FALSE(third.certFp.empty());
+    CHECK(third.certFp != first.certFp);
+    CHECK(third.certFp != idFp);
+    CHECK(third.acf == idFp);
+    CHECK_THAT(third.cfs, Catch::Matchers::UnorderedEquals(std::vector<std::string>{idFp, third.certFp}));
+    CHECK(oidcClient.session_pair.cert == third.certPtr);
+    CHECK(oidcClient.retired_pair.cert == nullptr);
+    CHECK(oidcClient.session_cert_rotate_at > 1);
+
+    // and the refresh that presents the new cert is accepted
+    REQUIRE(oidc_client_refresh(&oidcClient) == 0);
+    uv_run(l, UV_RUN_DEFAULT);
+    REQUIRE(got.list.size() == 4);
+    const Delivery fourth = got.list[3];
+    CHECK(fourth.token != third.token);
+    CHECK(fourth.certFp == third.certFp);
+    CHECK_THAT(fourth.cfs, Catch::Matchers::UnorderedEquals(std::vector<std::string>{idFp, third.certFp}));
+
+    CHECK(got.notOk == 0);
 }
 
 TEST_CASE_METHOD(ZitiTestCase, "oidc-totp", "[totp]") {

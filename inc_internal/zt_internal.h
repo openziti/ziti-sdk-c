@@ -177,13 +177,9 @@ struct ziti_ctx {
     tls_context *e2ee_host_tls;
     // kept apart from tlsCtx so only e2ee is restricted
     tls_context *e2ee_dial_tls;
-    // a session cert the context asked the controller for itself, for an identity without a cert whose auth method
-    // delivers none (OIDC). owned: freed by ztx_clear_session_creds
-    struct tls_credentials session_creds;
-    deadline_t session_creds_deadline;
     // the X509 credential of the session, installed on every context: what the last authentication delivered with
     // the token (ztx_install_creds), or the identity cert (ztx_set_identity_cert). borrowed, never freed here. empty:
-    // the contexts present the identity cert (id_creds), a session cert of their own (session_creds), or none
+    // the contexts present the identity cert (id_creds), or none
     struct tls_credentials session_x509;
     // map<erUrl,ziti_channel>
     model_map channels;
@@ -310,18 +306,14 @@ int ztx_init_external_auth(ziti_context ztx, const ziti_jwt_signer *signer, bool
 // a new external token arrived: completes the authentication that waited for the secondary one, if it is that one's
 void ztx_ext_token_received(ziti_context ztx, const zt_jwt *jwt);
 void ztx_dump_external_auth(ziti_context ztx, int (*printer)(void *arg, const char *fmt, ...), void *ctx);
-// asks the controller for a session cert of the context's own, unless the auth method delivered a cert to present
-extern void ztx_request_session_cert(ziti_context ztx);
-extern void ztx_clear_session_creds(ziti_context ztx);
 // sets the cert on channel_tls and both e2ee contexts so they don't drift apart
 extern int ztx_set_channel_cert(ziti_context ztx, tlsuv_private_key_t key, tlsuv_certificate_t cert);
 // presents the cert an authentication delivered (the X509 credential of its chain: a session pair, else the identity
-// cert) on the controller TLS context, the channels and the e2ee contexts, in place of a session cert of the context's
-// own, which is freed, and records it in `session_x509`. The cert stays the auth method's: it is borrowed, never freed
-// here. Returns false if a context refuses it: they present the identity cert again, and nothing in its place
+// cert) on the controller TLS context, the channels and the e2ee contexts, and records it in `session_x509`. The cert
+// stays the auth method's: it is borrowed, never freed here. Returns false if a context refuses it: they present the
+// identity cert again, and nothing in its place
 extern bool ztx_install_creds(ziti_context ztx, const zt_x509 *creds);
-// every context presents the identity cert again (or none), and nothing in its place: a session cert of the
-// context's own is freed, an installed pair is forgotten
+// every context presents the identity cert again (or none), and nothing in its place: an installed pair is forgotten
 extern void ztx_clear_creds(ziti_context ztx);
 // what the context presents with the token of a chain an authentication delivered: the X509 credential of the chain;
 // none, and the context presents what it did unless that was a pair an earlier delivery brought

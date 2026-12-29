@@ -34,10 +34,6 @@
 
 namespace {
 
-// payload {"iss":"test","exp":4000000000}; the signature is never verified
-constexpr const char *FAKE_JWT =
-    "eyJhbGciOiJub25lIn0.eyJpc3MiOiJ0ZXN0IiwiZXhwIjo0MDAwMDAwMDAwfQ.sig";
-
 json_object *parseBody(const std::string &body) {
     json_object *j = json_tokener_parse(body.c_str());
     REQUIRE(j != nullptr);

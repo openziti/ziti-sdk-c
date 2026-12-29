@@ -136,7 +136,8 @@ XX(domain, model_string, none, domain, __VA_ARGS__)
 #define ZITI_AUTH_REQ(XX, ...) \
 XX(sdk_info, ziti_sdk_info, none, sdkInfo, __VA_ARGS__) \
 XX(env_info, ziti_env_info, ptr, envInfo, __VA_ARGS__) \
-XX(config_types, model_string, list, configTypes, __VA_ARGS__)
+XX(config_types, model_string, list, configTypes, __VA_ARGS__) \
+XX(csr_pem, model_string, none, csrPem, __VA_ARGS__)
 
 #define ZITI_ENROLLMENT_RESP(XX, ...) \
 XX(cert, model_string, none, cert, __VA_ARGS__) \
